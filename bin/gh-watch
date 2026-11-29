@@ -44,12 +44,18 @@ module GhWatch
   end
 
   # A GraphQL `errors` response (HTTP 200, not a transport/HTTP failure).
-  # Carries GitHub's `errors[0].type` so callers can tell a permanent
-  # failure (deleted/unreachable node, bad cursor: NOT_FOUND) from a
-  # transient one (RATE_LIMITED and anything else) that must propagate and
-  # be retried instead of being dropped as if the data were really gone.
+  # Carries GitHub's `errors[0].type` so callers can tell a transient
+  # failure (RATE_LIMITED and similar: worth retrying) from a permanent one
+  # that must not be retried forever. TEMPORARY_TYPES is a short allowlist,
+  # not a denylist: a real but unlisted type (bad cursor --
+  # INVALID_CURSOR_ARGUMENTS -- a deleted/transferred node, or anything
+  # else) and an `errors` entry with *no* `type` at all (seen on some older
+  # GHES versions) both count as permanent. Guessing wrong the other way
+  # (treating an unknown type as temporary) re-raises it forever and stalls
+  # the whole poll on every later run instead of just dropping that one
+  # batch/segment.
   class GraphqlError < ApiError
-    PERMANENT_TYPES = %w[NOT_FOUND].freeze
+    TEMPORARY_TYPES = %w[RATE_LIMITED SERVICE_UNAVAILABLE INTERNAL].freeze
 
     attr_reader :type
 
@@ -59,7 +65,7 @@ module GhWatch
     end
 
     def permanent?
-      PERMANENT_TYPES.include?(type)
+      !TEMPORARY_TYPES.include?(type)
     end
   end
 
@@ -321,11 +327,28 @@ module GhWatch
       json = parse(body, 'POST', url, status)
       raise ApiError.new('POST', URI(url).path, status, 'invalid JSON') unless json.is_a?(Hash)
 
-      errs = Array(json['errors'])
+      errs = Array(json['errors']).grep(Hash)
       unless errs.empty?
-        first = errs.first.is_a?(Hash) ? errs.first : {}
-        raise GraphqlError.new('POST', URI(url).path, status, "graphql: #{first['message']}", first['type'])
+        # A batch (DETAILS_BATCH pull requests in one query) can mix a
+        # permanent error for one PR (NOT_FOUND: deleted/transferred) with a
+        # temporary one for another (RATE_LIMITED); checking only errs.first
+        # used to let whichever error happened to sort first decide for the
+        # whole response, so a rate limit hiding behind a NOT_FOUND got
+        # treated as permanent and the entire batch was dropped as if every
+        # PR in it were really gone, instead of propagating so the poll
+        # fails and retries. If any error in the array has a temporary type,
+        # the response as a whole is temporary.
+        chosen = errs.find { |e| GraphqlError::TEMPORARY_TYPES.include?(e['type']) } || errs.first
+        raise GraphqlError.new('POST', URI(url).path, status, "graphql: #{chosen['message']}", chosen['type'])
       end
+      # HTTP 200 with neither `errors` nor a `data` object is not a GraphQL
+      # `errors` response at all -- it's a malformed/unexpected reply (seen
+      # from a misbehaving proxy or an edge-case GHES response), not
+      # evidence that any node is actually gone. Treated as temporary (a
+      # plain ApiError, not GraphqlError, so callers that only special-case
+      # GraphqlError#permanent? always re-raise it): the poll fails and the
+      # next one retries, instead of a permanent error's batch/segment being
+      # silently dropped as if the data were confirmed missing.
       raise ApiError.new('POST', URI(url).path, status, 'graphql: no data') unless json['data'].is_a?(Hash)
 
       rl = json.dig('data', 'rateLimit')
@@ -1290,7 +1313,24 @@ module GhWatch
         snapshot = @resume_snapshot[k]
         next if snapshot.nil? || snapshot.empty?
 
-        @resume[k] = (snapshot.map(&:dup) + @resume_new[k]).first(RESUME_SEGMENT_CAP)
+        combined = snapshot.map(&:dup) + @resume_new[k]
+        kept_segments = combined.first(RESUME_SEGMENT_CAP)
+        # Same cap as truncated!, and the same silent-growth bug it already
+        # guards against: without this, restoring the pre-poll snapshot plus
+        # this poll's own fresh-top gap(s) could push the list past
+        # RESUME_SEGMENT_CAP with nothing warning and `capped` never set,
+        # unlike truncated!'s own over-cap branch.
+        if combined.size > RESUME_SEGMENT_CAP
+          last = kept_segments.last
+          unless last && last['capped']
+            number, conn_name = k.split(':', 2)
+            warn "gh-watch: #{@owner}/#{@name}##{number} #{conn_name} has more than #{RESUME_SEGMENT_CAP} pending " \
+                 'resume gaps; dropping the newest ones instead of growing without bound ' \
+                 '(some older events may be missing)'
+          end
+          last['capped'] = true if last
+        end
+        @resume[k] = kept_segments
       end
       @events = kept.map { |p| p[:event] }
 

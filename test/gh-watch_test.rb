@@ -595,6 +595,55 @@ class GhWatchTest < Minitest::Test
     assert_equal 'CUR', segments[1]['cursor'], "segment 1 is the fresh-top gap truncated! pushed this same poll"
   end
 
+  def test_a_dropped_backlog_restore_that_exceeds_the_cap_warns_and_marks_capped
+    # Same shape as the test above, but PR 7's '7:comments' key already has
+    # RESUME_SEGMENT_CAP segments pending before this poll (C7 plus filler).
+    # finalize's restore used to silently re-grow the list past the cap with
+    # `.first(RESUME_SEGMENT_CAP)` and no warning, unlike truncated!'s own
+    # over-cap branch -- a connection that stays badly behind could grow its
+    # resume list (and the state file) without bound every time the event
+    # cap dropped its backlog group.
+    filler = (1...GhWatch::RESUME_SEGMENT_CAP).map { |i| { 'cursor' => "C7F#{i}", 'target' => ago(55_000 + i) } }
+    write_state(base_state(
+                  'prs' => { '5' => { 'head' => SHA_A, 'ci' => 'none' }, '6' => { 'head' => SHA_A, 'ci' => 'none' },
+                             '7' => { 'head' => SHA_A, 'ci' => 'none' } },
+                  'resume' => {
+                    '5:comments' => [{ 'cursor' => 'C5', 'target' => ago(100_000) }],
+                    '6:comments' => [{ 'cursor' => 'C6', 'target' => ago(80_000) }],
+                    '7:comments' => [{ 'cursor' => 'C7', 'target' => ago(60_000) }] + filler
+                  }, 'backlog' => true
+                ))
+    fresh_top = (1..100).map { |i| comment(75_000 + i, 'carol', ago(300 - i)) } # PR 7's live, same-poll truncation
+    @gql = graphql(open: [pr(number: 5), pr(number: 6), pr(number: 7, comments: fresh_top, comments_more: true)])
+    chunks = {
+      5 => (1..100).map { |i| comment(50_000 + i, 'bob', ago(100_000 - i)) },
+      6 => (1..100).map { |i| comment(60_000 + i, 'bob', ago(80_000 - i)) },
+      7 => (1..100).map { |i| comment(70_000 + i, 'bob', ago(60_000 - i)) }
+    }
+    @routes['POST /graphql'] = lambda do |req|
+      q = req.json['query']
+      if q.include?('comments(last: 50')
+        n = req.json['variables']['number']
+        [200, {}, { 'data' => { 'repository' => { 'pullRequest' => {
+          'comments' => { 'pageInfo' => { 'hasPreviousPage' => false, 'startCursor' => nil }, 'nodes' => chunks.fetch(n) }
+        } }, 'rateLimit' => { 'cost' => 1, 'remaining' => 1 } } }]
+      elsif q.include?('p0: pullRequest(')
+        [200, {}, details_for(req)]
+      else
+        [200, {}, @gql]
+      end
+    end
+    events = run_watch
+    assert_equal 0, @status, @err
+    assert_equal 200, events.size, 'the cap still applies'
+    segments = next_state.dig('resume', '7:comments')
+    assert_equal GhWatch::RESUME_SEGMENT_CAP, segments.size,
+                 "the restored pre-poll snapshot plus this poll's new gap is capped, not left to grow past it"
+    assert_equal 'C7', segments[0]['cursor'], 'segment 0 is restored to its pre-poll cursor, not left completed'
+    assert segments.last['capped'], 'the segment the cap dropped is marked, same as truncated!\'s own over-cap branch'
+    assert_match(/more than #{GhWatch::RESUME_SEGMENT_CAP} pending resume gaps/, @err)
+  end
+
   def test_dropped_backlog_restore_keeps_every_pre_poll_segment_not_just_the_first
     # PR 7's resume key already has TWO pending segments before this poll
     # starts (a still-pending gap, C7B, behind the one being drained, C7).
@@ -685,6 +734,49 @@ class GhWatchTest < Minitest::Test
     assert_equal "gh-watch: POST /graphql -> 502 Bad Gateway\n", @err
     refute File.exist?(File.join(@state_dir, 'state.json.next'))
     assert_empty Dir.children(@state_dir) - ['state.json']
+  end
+
+  def test_graphql_no_data_response_fails_the_poll_as_temporary
+    # HTTP 200 with neither an `errors` array nor a `data` object is not a
+    # GraphQL `errors` response at all (a malformed/unexpected reply, not
+    # proof any node is really gone).
+    write_state(base_state)
+    @routes['POST /graphql'] = ->(_) { [200, {}, { 'rateLimit' => { 'cost' => 1, 'remaining' => 1 } }] }
+    assert_empty run_watch
+    assert_equal 2, @status
+    assert_equal "gh-watch: POST /graphql -> 200 graphql: no data\n", @err
+    refute File.exist?(File.join(@state_dir, 'state.json.next'))
+  end
+
+  def test_graphql_no_data_response_for_a_resume_only_batch_fails_the_poll_instead_of_dropping_the_entry
+    # Decision: a 'no data' response is a plain ApiError, not a GraphqlError,
+    # so it is never eligible for any of the `e.is_a?(GraphqlError) &&
+    # e.permanent?` permanent-drop paths in fetch_resume_details/
+    # drain_backlog and always propagates -- the poll fails and the next one
+    # retries, the same as a transport error or a RATE_LIMITED response,
+    # instead of PR 5's resume entry being silently dropped as if its data
+    # were confirmed missing. (Unlike the top-level-query case above, this
+    # path actually branches on GraphqlError#permanent?, so it is the one
+    # that actually exercises the decision.)
+    write_state(base_state('prs' => { '5' => { 'head' => SHA_A, 'ci' => 'none' },
+                                      '6' => { 'head' => SHA_A, 'ci' => 'none' } },
+                           'resume' => { '5:comments' => [{ 'cursor' => 'CUR', 'target' => ago(500) }] },
+                           'backlog' => true))
+    @gql = graphql(open: [pr(number: 6, created: ago(10))])
+    @routes['POST /graphql'] = lambda do |req|
+      q = req.json['query']
+      if q.include?('p0: pullRequest(') && req.json['variables']['n0'] == 5
+        [200, {}, { 'rateLimit' => { 'cost' => 1, 'remaining' => 1 } }]
+      elsif q.include?('p0: pullRequest(')
+        [200, {}, details_for(req)]
+      else
+        [200, {}, @gql]
+      end
+    end
+    events = run_watch
+    assert_equal 2, @status, 'a malformed no-data response must fail the poll instead of dropping the resume entry'
+    refute_match(/resume PR detail fetch failed/, @err)
+    refute File.exist?(File.join(@state_dir, 'state.json.next')), 'no state is written on a failed poll'
   end
 
   def test_rest_403_and_graphql_errors
@@ -1258,10 +1350,14 @@ class GhWatchTest < Minitest::Test
 
   def test_a_graphql_errors_response_during_a_drain_counts_as_a_failed_page
     # GitHub answers an `errors` array, not a bare `pullRequest: nil`, for an
-    # invalid cursor (or a PR deleted/transferred/gone since the cursor was
-    # saved). Without rescuing it, this used to raise out of drain_backlog
-    # and fail the whole poll on every later run instead of being treated
-    # like any other bad page.
+    # invalid cursor. A live query with `before:"garbage"` actually returns
+    # type INVALID_CURSOR_ARGUMENTS, not NOT_FOUND -- using NOT_FOUND here
+    # used to hide the fact that INVALID_CURSOR_ARGUMENTS fell through
+    # PERMANENT_TYPES (a allowlist of exactly one type) and counted as
+    # temporary, re-raising forever and stalling every later poll instead of
+    # being treated like any other bad page. Without rescuing it at all, this
+    # used to raise out of drain_backlog and fail the whole poll on every
+    # later run too.
     write_state(base_state('prs' => { '5' => { 'head' => SHA_A, 'ci' => 'none' } },
                            'resume' => { '5:comments' => [{ 'cursor' => 'CUR', 'target' => ago(500) }] },
                            'backlog' => true))
@@ -1269,7 +1365,8 @@ class GhWatchTest < Minitest::Test
     @routes['POST /graphql'] = lambda do |req|
       q = req.json['query']
       if q.include?('comments(last: 50')
-        [200, {}, { 'errors' => [{ 'message' => 'Could not resolve to a node with the global id of X', 'type' => 'NOT_FOUND' }] }]
+        [200, {}, { 'errors' => [{ 'message' => '`before` does not appear to be a valid cursor.',
+                                   'type' => 'INVALID_CURSOR_ARGUMENTS' }] }]
       elsif q.include?('p0: pullRequest(')
         [200, {}, details_for(req)]
       else
@@ -1283,6 +1380,37 @@ class GhWatchTest < Minitest::Test
     assert next_state['backlog'], 'the gap is still open'
     assert_equal [{ 'cursor' => 'CUR', 'target' => ago(500), 'attempts' => 1 }], next_state.dig('resume', '5:comments'),
                  'a GraphQL errors response is treated exactly like any other bad page: counted, cursor untouched'
+  end
+
+  def test_a_graphql_errors_response_with_no_type_during_a_drain_counts_as_a_failed_page
+    # Some older GHES versions (or any server) can answer an `errors` entry
+    # with no `type` key at all. Treating a missing type as anything but
+    # permanent (it used to only treat the single listed PERMANENT_TYPES
+    # entry as permanent, so a missing type fell on the temporary side) would
+    # re-raise this forever and stall every later poll on the same bad
+    # cursor, instead of counting it as one failed page like any other
+    # permanent GraphQL error.
+    write_state(base_state('prs' => { '5' => { 'head' => SHA_A, 'ci' => 'none' } },
+                           'resume' => { '5:comments' => [{ 'cursor' => 'CUR', 'target' => ago(500) }] },
+                           'backlog' => true))
+    @gql = graphql(open: [pr(number: 5)])
+    @routes['POST /graphql'] = lambda do |req|
+      q = req.json['query']
+      if q.include?('comments(last: 50')
+        [200, {}, { 'errors' => [{ 'message' => 'Something went wrong while executing your query.' }] }]
+      elsif q.include?('p0: pullRequest(')
+        [200, {}, details_for(req)]
+      else
+        [200, {}, @gql]
+      end
+    end
+    events = run_watch
+    assert_equal 0, @status, @err
+    assert_empty events, 'nothing was actually fetched'
+    assert_empty @err, 'a single failed attempt does not warn yet'
+    assert next_state['backlog'], 'the gap is still open'
+    assert_equal [{ 'cursor' => 'CUR', 'target' => ago(500), 'attempts' => 1 }], next_state.dig('resume', '5:comments'),
+                 'an errors entry with no type is treated as permanent, exactly like any other bad page'
   end
 
   def test_a_rate_limited_graphql_error_during_a_drain_is_not_treated_as_permanent
@@ -1363,6 +1491,40 @@ class GhWatchTest < Minitest::Test
     events = run_watch
     assert_equal 2, @status, 'a rate limit must fail the poll instead of dropping the resume entry'
     refute_match(/resume PR detail fetch failed/, @err)
+    refute File.exist?(File.join(@state_dir, 'state.json.next')), 'no state is written on a failed poll'
+  end
+
+  def test_a_resume_only_batch_with_mixed_error_types_fails_the_poll_as_temporary
+    # fetch_resume_details batches every resume-only PR number (here 5 and 6,
+    # both <= DETAILS_BATCH) into a single GraphQL query; GitHub can return
+    # more than one entry in that one response's `errors` array (one per bad
+    # id). Checking only errs.first used to let a RATE_LIMITED entry hide
+    # behind an earlier NOT_FOUND: the whole batch was treated as a permanent
+    # NOT_FOUND and retried one PR at a time (eating the rate limit again on
+    # each), instead of failing the poll so the next one retries once the
+    # limit resets.
+    write_state(base_state('prs' => { '5' => { 'head' => SHA_A, 'ci' => 'none' },
+                                      '6' => { 'head' => SHA_A, 'ci' => 'none' },
+                                      '7' => { 'head' => SHA_A, 'ci' => 'none' } },
+                           'resume' => { '5:comments' => [{ 'cursor' => 'CUR', 'target' => ago(500) }],
+                                         '6:comments' => [{ 'cursor' => 'CUR2', 'target' => ago(500) }] },
+                           'backlog' => true))
+    @gql = graphql(open: [pr(number: 7, created: ago(10))])
+    @routes['POST /graphql'] = lambda do |req|
+      q = req.json['query']
+      if q.include?('p0: pullRequest(') && req.json['variables']['n0'] == 5
+        [200, {}, { 'errors' => [{ 'message' => 'Could not resolve to a PullRequest', 'type' => 'NOT_FOUND' },
+                                 { 'message' => 'API rate limit exceeded', 'type' => 'RATE_LIMITED' }] }]
+      elsif q.include?('p0: pullRequest(')
+        [200, {}, details_for(req)]
+      else
+        [200, {}, @gql]
+      end
+    end
+    events = run_watch
+    assert_equal 2, @status, 'a RATE_LIMITED entry anywhere in errors must fail the poll, not just errs.first'
+    assert_match(/RATE_LIMITED|rate limit/, @err)
+    refute_match(/resume PR detail fetch failed/, @err, 'must not fall back to the permanent per-PR retry path')
     refute File.exist?(File.join(@state_dir, 'state.json.next')), 'no state is written on a failed poll'
   end
 
