@@ -122,6 +122,30 @@ override_slots 2> "$dir/err7" || true
 assert_eq 'expired out-of-range override does not change min_idle' 25 "$min_idle"
 assert_no_match 'expired override does not warn about an out-of-range min_idle' 'ignoring out-of-range' "$(cat "$dir/err7")"
 
+# A 4-digit (or longer) idle_min must warn and fall back too, not just a
+# 3-digit one: the `????*)` branch used to clear idle_min without recording
+# idle_min_overlarge, so 150 warned but 1000 was silently ignored.
+printf '3 %s 1000\n' "$future" > "$dir/slots"
+idle_min_ignored_warned=
+min_idle=25
+slots=2
+override_slots 2> "$dir/err8"
+assert_eq 'a 4-digit min_idle falls back to the current value' 25 "$min_idle"
+assert_match 'a 4-digit min_idle warns too' 'ignoring out-of-range' "$(cat "$dir/err8")"
+
+# HEAVY_MIN_IDLE already set in the environment must suppress the
+# out-of-range warning too, the same as it does for the floor warning above.
+HEAVY_MIN_IDLE=30
+idle_min_ignored_warned=
+min_idle=30
+slots=2
+printf '3 %s 150\n' "$future" > "$dir/slots"
+override_slots 2> "$dir/err9"
+assert_eq 'HEAVY_MIN_IDLE already set wins over an out-of-range file value' 30 "$min_idle"
+assert_no_match 'HEAVY_MIN_IDLE already set suppresses the out-of-range warning' 'ignoring out-of-range' \
+  "$(cat "$dir/err9")"
+unset HEAVY_MIN_IDLE
+
 if [ "$failures" -eq 0 ]; then
   echo "heavy_test.sh: all assertions passed"
 else

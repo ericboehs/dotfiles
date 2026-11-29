@@ -121,7 +121,7 @@ override_slots() {
   # own default/env value, same as a 2-field file with no idle_min at all.
   idle_min_overlarge=
   if [ -n "${idle_min:-}" ]; then
-    case "$idle_min" in ????*) idle_min= ;; esac
+    case "$idle_min" in ????*) idle_min_overlarge=$idle_min; idle_min= ;; esac
     if [ -n "$idle_min" ] && [ "$idle_min" -gt 100 ]; then
       # Don't warn yet (see below): clearing idle_min here is needed so a
       # bad value never reaches the floor check or min_idle, but an expired
