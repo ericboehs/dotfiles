@@ -917,17 +917,28 @@ module GhWatch
     end
 
     # A type GitHub is known to use for "this really doesn't exist"
-    # (GraphqlError#known_permanent?) drops the resume entry right away.
+    # (GraphqlError#known_permanent?) drops the resume entry right away --
+    # directly here, not left for drain_stuck_resumes: that only runs for a
+    # number missing from `open.map(number)` entirely, so a PR that is still
+    # open but quiet (updated before @qsince, so absent from open_numbers
+    # but present in `open`) never reaches it, and the entry would otherwise
+    # never be dropped at all.
     # Everything else reaching here -- an unlisted type such as FORBIDDEN, or
     # a missing type, including one shaped like GitHub's own timeout message
     # -- might still be transient: counted toward RESUME_MAX_ATTEMPTS the
     # same way drain_backlog counts a bad page (see reset_detail_attempts for
     # the other half), and @resume_detail_retry told to drain_stuck_resumes
     # so it keeps the entry for another poll instead of losing the gap on
-    # the first failure.
+    # the first failure. At the limit, this must drop the entry itself for
+    # the same open-but-quiet reason as known_permanent? above -- otherwise
+    # "giving up" never actually gives up for that PR: it keeps retrying
+    # (and keeps `backlog` true, forcing a full query every poll) forever.
     def record_detail_failure(n, err)
       warn "gh-watch: #{@owner}/#{@name}##{n} resume PR detail fetch failed (#{err.message})"
-      return if err.known_permanent?
+      if err.known_permanent?
+        @resume.delete_if { |key, _| key.start_with?("#{n}:") }
+        return
+      end
 
       keys = @resume.keys.select { |key| key.start_with?("#{n}:") }
       return if keys.empty?
@@ -936,6 +947,7 @@ module GhWatch
       if attempts >= RESUME_MAX_ATTEMPTS
         warn "gh-watch: #{@owner}/#{@name}##{n} resume PR detail fetch failed #{attempts} times in a row; " \
              'giving up on this gap (some older events may be missing)'
+        @resume.delete_if { |key, _| key.start_with?("#{n}:") }
       else
         keys.each { |key| @resume[key].first['detail_attempts'] = attempts }
         @resume_detail_retry << n
@@ -1397,7 +1409,13 @@ module GhWatch
         snapshot = @resume_snapshot[k]
         next if snapshot.nil? || snapshot.empty?
 
-        combined = snapshot.map(&:dup) + @resume_new[k]
+        # A detail fetch that succeeded this same poll already cleared
+        # 'detail_attempts' from the live @resume entry (reset_detail_attempts),
+        # but @resume_snapshot was captured before that, at the top of the
+        # poll -- restoring it verbatim would bring the stale count right
+        # back, so a later run of failures could give up after fewer than
+        # RESUME_MAX_ATTEMPTS attempts. Strip it from the restored copy too.
+        combined = snapshot.map { |seg| seg.dup.tap { |s| s.delete('detail_attempts') } } + @resume_new[k]
         kept_segments = combined.first(RESUME_SEGMENT_CAP)
         # Same cap as truncated!, and the same silent-growth bug it already
         # guards against: without this, restoring the pre-poll snapshot plus
