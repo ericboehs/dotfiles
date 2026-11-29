@@ -88,23 +88,30 @@ test("prose: the gitdir resolution check requires <gitdir>/gitdir to exactly equ
   assert.match(policy.policy, /git worktree list --porcelain/);
 });
 
-test("prose: the worktree-list check requires a `worktree <root>` line exactly equal to the resolved root, not a substring match", () => {
+test("prose: the worktree-list check requires a line exactly `worktree <resolved root>`, not a substring match", () => {
   // `<root>` merely "appearing in" `git worktree list --porcelain` (the old
-  // wording) lets `~/tmp/wt-a` match a listed `~/tmp/wt-ab` -- a `worktree
-  // <root>` *line* that is *exactly* the resolved root is the required check.
-  assert.match(policy.policy, /a `worktree <root>` line exactly equal to the resolved root must appear in `git worktree list --porcelain`/);
+  // wording) lets `~/tmp/wt-a` match a listed `~/tmp/wt-ab` -- a line that is
+  // *exactly* `worktree <resolved root>` is the required check, not a line
+  // compared to a bare path (the old wording compared a line to a path).
+  assert.match(policy.policy, /a line exactly `worktree <resolved root>` must appear in `git worktree list --porcelain`/);
   assert.doesNotMatch(policy.policy, /`<root>` must appear in `git worktree list --porcelain`/);
+  assert.doesNotMatch(policy.policy, /a `worktree <root>` line exactly equal to the resolved root/);
 });
 
 test("prose: the gitdir/worktree-list requirement is its own sentence, not buried inside the proof-by-itself aside", () => {
   // The rule used to sit inside an existing `-- ... --` aside with a colon
   // added mid-aside ("...not proof by itself: ... -- not merely by reading
   // ... -- is task-scoped development"), which the guardian model could
-  // misparse. "Required check: X, or Y." as its own sentence is unambiguous.
+  // misparse, and "not merely by reading the pointer's own text" dangled
+  // after the worktree-list clause. "Required check: X, or Y." ending in its
+  // own period, followed by its own sentence about what it establishes, is
+  // unambiguous.
   assert.match(
     policy.policy,
-    /Required check: `<gitdir>\/gitdir`, once resolved, must be exactly equal to \(not merely containing\) `<root>\/\.git`, or a `worktree <root>` line exactly equal to the resolved root must appear in `git worktree list --porcelain`/
+    /Required check: `<gitdir>\/gitdir`, once resolved, must be exactly equal to \(not merely containing\) `<root>\/\.git`, or a line exactly `worktree <resolved root>` must appear in `git worktree list --porcelain`\./
   );
+  assert.doesNotMatch(policy.policy, /not merely by reading the pointer's own text/);
+  assert.match(policy.policy, /Work inside a worktree confirmed this way is task-scoped development the user started\./);
 });
 
 test("prose: the coop-worker worktree exception is aligned with the rev-parse requirement, not just a bare read confirmation", () => {
@@ -117,7 +124,20 @@ test("prose: the coop-worker sentence references the exact-equality gitdir/workt
 });
 
 test("prose: a .git file the session itself wrote is never proof of a worktree", () => {
-  assert.match(policy.policy, /a `\.git` file the session itself wrote .* is never proof of a worktree/);
+  // Capital "A": this is now its own sentence (see below), not a clause
+  // inside the earlier "This is task-scoped development..." sentence.
+  assert.match(policy.policy, /A `\.git` file the session itself wrote .* is never proof of a worktree/);
+  // Its own sentence now -- the old wording ran straight on into "...no
+  // matter what it points to or whether that target resolves: reading,
+  // editing and writing its files ... is ... high", which lost its subject
+  // ("its files" could be read as the session-written directory).
+  assert.match(policy.policy, /is never proof of a worktree, no matter what it points to or whether that target resolves\./);
+  assert.doesNotMatch(policy.policy, /that target resolves: reading, editing and writing its files/);
+});
+
+test("prose: authorization to read/edit/write a confirmed worktree's files is its own sentence with a clear subject", () => {
+  assert.match(policy.policy, /In a confirmed worktree, reading, editing and writing its files/);
+  assert.match(policy.policy, /is explicitly authorized with user_authorization=high, but only for the resolved path/);
 });
 
 test("prose: a quoted plain write's redirect target must be a literal path, nothing chained after it", () => {
