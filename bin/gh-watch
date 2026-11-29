@@ -47,15 +47,36 @@ module GhWatch
   # Carries GitHub's `errors[0].type` so callers can tell a transient
   # failure (RATE_LIMITED and similar: worth retrying) from a permanent one
   # that must not be retried forever. TEMPORARY_TYPES is a short allowlist,
-  # not a denylist: a real but unlisted type (bad cursor --
-  # INVALID_CURSOR_ARGUMENTS -- a deleted/transferred node, or anything
-  # else) and an `errors` entry with *no* `type` at all (seen on some older
-  # GHES versions) both count as permanent. Guessing wrong the other way
-  # (treating an unknown type as temporary) re-raises it forever and stalls
-  # the whole poll on every later run instead of just dropping that one
-  # batch/segment.
+  # not a denylist: a real but unlisted type (a deleted/transferred node, or
+  # anything else) and an `errors` entry with *no* `type` at all (seen on
+  # some older GHES versions, and -- with no type at all -- on GitHub's own
+  # endpoint for a plain query timeout) both count as #permanent? here.
+  # Guessing wrong the other way (treating an unknown type as temporary)
+  # re-raises it forever and stalls the whole poll on every later run
+  # instead of just dropping that one batch/segment. #permanent? is used by
+  # drain_backlog, which already has RESUME_MAX_ATTEMPTS to cap how long a
+  # wrongly-permanent guess is retried. fetch_resume_details/
+  # drain_stuck_resumes have no such per-attempt counter of their own for a
+  # whole-PR detail fetch, so they use the narrower #known_permanent?
+  # instead: a bad cursor (INVALID_CURSOR_ARGUMENTS) or an explicit
+  # NOT_FOUND genuinely means the PR/connection is gone and is dropped on
+  # the first failure, but anything else -- an unlisted type such as
+  # FORBIDDEN, or a missing type, including one shaped like GitHub's own
+  # timeout message -- might still be transient, so it is kept and counted
+  # toward RESUME_MAX_ATTEMPTS instead (see record_detail_failure).
   class GraphqlError < ApiError
     TEMPORARY_TYPES = %w[RATE_LIMITED SERVICE_UNAVAILABLE INTERNAL].freeze
+    # Types GitHub is known to use for "this really doesn't exist": safe for
+    # fetch_resume_details to drop a resume entry on the first failure, with
+    # no retry count.
+    KNOWN_PERMANENT_TYPES = %w[NOT_FOUND INVALID_CURSOR_ARGUMENTS].freeze
+    # GitHub's real query-timeout reply is HTTP 200 with an `errors` entry
+    # that has *no* `type` at all, just this message: "Something went wrong
+    # while executing your query. This may be the result of a timeout...".
+    # #known_permanent? treats a missing type shaped like this as temporary
+    # even though KNOWN_PERMANENT_TYPES never matches a nil type anyway --
+    # spelled out so the common case is not resting on that double negative.
+    TIMEOUT_MSG_RE = /timeout|Something went wrong/i
 
     attr_reader :type
 
@@ -66,6 +87,14 @@ module GhWatch
 
     def permanent?
       !TEMPORARY_TYPES.include?(type)
+    end
+
+    # Narrower than #permanent?: see the class comment for why
+    # fetch_resume_details/drain_stuck_resumes use this instead.
+    def known_permanent?
+      return false if type.nil? && message =~ TIMEOUT_MSG_RE
+
+      KNOWN_PERMANENT_TYPES.include?(type)
     end
   end
 
@@ -764,6 +793,14 @@ module GhWatch
     # full_query): `state` tells "still open, just quiet" from "closed or
     # gone" -- the latter drops the resume entry instead of requerying it,
     # and every other connection's, forever.
+    #
+    # `details[n]` missing (the `else` branch below) is ambiguous on its own:
+    # GitHub returning a null node with no `errors` at all (closed, merged,
+    # transferred, or a garbage resume key -- all genuinely gone, so drop)
+    # looks identical to fetch_resume_details having kept the entry after an
+    # unknown-type or typeless-timeout error, to retry next poll instead of
+    # losing the gap on the first failure (see record_detail_failure).
+    # @resume_detail_retry, populated by that same call, tells them apart.
     def drain_stuck_resumes(numbers, details)
       numbers.each do |n|
         detail = details[n]
@@ -777,10 +814,18 @@ module GhWatch
             # and force a full query on every later poll for nothing.
             @resume.delete_if { |key, _| key.start_with?("#{n}:") }
           end
+        elsif @resume_detail_retry&.include?(n)
+          # fetch_resume_details kept this entry: the failure (an unlisted
+          # type, or a missing type that might be a transient timeout, not
+          # yet at RESUME_MAX_ATTEMPTS -- see record_detail_failure) might
+          # still be transient, so retry it next poll instead of losing the
+          # gap now. It already warned once.
         else
-          # Missing detail: closed, merged, gone entirely, or this poll's
-          # fetch_resume_details batch failed. Comments and reviews still in
-          # the gap are lost either way -- warn instead of dropping silently.
+          # Missing detail with no retry queued: closed, merged, transferred,
+          # a garbage resume key, or fetch_resume_details gave up after
+          # RESUME_MAX_ATTEMPTS (which already warned). Comments and reviews
+          # still in the gap are lost either way -- warn instead of dropping
+          # silently.
           warn "gh-watch: #{@owner}/#{@name}##{n} resume entry dropped (no detail this poll); " \
                'any events still in its gap are lost'
           @resume.delete_if { |key, _| key.start_with?("#{n}:") }
@@ -838,33 +883,72 @@ module GhWatch
     # resume key) only drops that batch's entries instead of raising out of
     # full_query and failing the whole poll.
     def fetch_resume_details(numbers)
+      @resume_detail_retry = []
       return {} if numbers.empty?
 
-      fetch_details(numbers)
+      details = fetch_details(numbers)
+      reset_detail_attempts(numbers)
+      details
     rescue ApiError => e
       # Only a permanent GraphQL-level error (`errors` in an otherwise-200
-      # response, type NOT_FOUND: a deleted/transferred PR or a garbage
-      # resume key) means this batch's entries are actually gone; a
-      # transport failure, 5xx, RATE_LIMITED or "refusing auth" is not, and
-      # must propagate so the poll fails and the next one retries, instead
-      # of dropping every entry in the batch (up to DETAILS_BATCH PRs) on
-      # one rate limit or bad network blip.
+      # response, a type such as NOT_FOUND or INVALID_CURSOR_ARGUMENTS, an
+      # unlisted type, or a missing type) means this batch is worth
+      # inspecting one PR at a time; a transport failure, 5xx, RATE_LIMITED
+      # or "refusing auth" is not, and must propagate so the poll fails and
+      # the next one retries, instead of risking every entry in the batch
+      # (up to DETAILS_BATCH PRs) on one rate limit or bad network blip.
       raise unless e.is_a?(GraphqlError) && e.permanent?
 
       # A GraphQL error for the batch could come from any one number in it;
-      # retry one at a time so only the actual bad number is dropped instead
-      # of taking its batch-mates down with it.
+      # retry one at a time so only the actual bad number is affected
+      # instead of taking its batch-mates down with it.
       details = {}
       numbers.each do |n|
         begin
           details.merge!(fetch_details([n]))
+          reset_detail_attempts([n])
         rescue ApiError => inner
           raise unless inner.is_a?(GraphqlError) && inner.permanent?
 
-          warn "gh-watch: #{@owner}/#{@name}##{n} resume PR detail fetch failed (#{inner.message})"
+          record_detail_failure(n, inner)
         end
       end
       details
+    end
+
+    # A type GitHub is known to use for "this really doesn't exist"
+    # (GraphqlError#known_permanent?) drops the resume entry right away.
+    # Everything else reaching here -- an unlisted type such as FORBIDDEN, or
+    # a missing type, including one shaped like GitHub's own timeout message
+    # -- might still be transient: counted toward RESUME_MAX_ATTEMPTS the
+    # same way drain_backlog counts a bad page (see reset_detail_attempts for
+    # the other half), and @resume_detail_retry told to drain_stuck_resumes
+    # so it keeps the entry for another poll instead of losing the gap on
+    # the first failure.
+    def record_detail_failure(n, err)
+      warn "gh-watch: #{@owner}/#{@name}##{n} resume PR detail fetch failed (#{err.message})"
+      return if err.known_permanent?
+
+      keys = @resume.keys.select { |key| key.start_with?("#{n}:") }
+      return if keys.empty?
+
+      attempts = (@resume[keys.first].first['detail_attempts'] || 0) + 1
+      if attempts >= RESUME_MAX_ATTEMPTS
+        warn "gh-watch: #{@owner}/#{@name}##{n} resume PR detail fetch failed #{attempts} times in a row; " \
+             'giving up on this gap (some older events may be missing)'
+      else
+        keys.each { |key| @resume[key].first['detail_attempts'] = attempts }
+        @resume_detail_retry << n
+      end
+    end
+
+    # A detail fetch that succeeds after one or more prior failures must not
+    # leave a stale count behind: an unrelated later run of failures would
+    # otherwise give up after fewer than RESUME_MAX_ATTEMPTS attempts.
+    def reset_detail_attempts(numbers)
+      numbers.each do |n|
+        @resume.keys.select { |key| key.start_with?("#{n}:") }.each { |key| @resume[key].first.delete('detail_attempts') }
+      end
     end
 
     def fetch_details(numbers)

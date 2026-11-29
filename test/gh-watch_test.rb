@@ -1528,6 +1528,72 @@ class GhWatchTest < Minitest::Test
     refute File.exist?(File.join(@state_dir, 'state.json.next')), 'no state is written on a failed poll'
   end
 
+  def test_a_resume_only_prs_typeless_timeout_error_is_kept_for_retry_instead_of_dropped
+    # GitHub's real query-timeout reply is HTTP 200 with an `errors` entry
+    # that has *no* `type` at all, just this message (seen live, not just in
+    # GHES docs). Unlike NOT_FOUND/INVALID_CURSOR_ARGUMENTS (proven to mean
+    # the PR/connection really is gone), a missing type is not proof of
+    # that: dropping the resume entry on the very first timeout would lose
+    # the gap for good even though the very next poll might just work.
+    write_state(base_state('prs' => { '5' => { 'head' => SHA_A, 'ci' => 'none' },
+                                      '6' => { 'head' => SHA_A, 'ci' => 'none' } },
+                           'resume' => { '5:comments' => [{ 'cursor' => 'CUR', 'target' => ago(500) }] },
+                           'backlog' => true))
+    @gql = graphql(open: [pr(number: 6, created: ago(10))])
+    @routes['POST /graphql'] = lambda do |req|
+      q = req.json['query']
+      if q.include?('p0: pullRequest(') && req.json['variables']['n0'] == 5
+        [200, {}, { 'errors' => [{ 'message' => 'Something went wrong while executing your query. This may be ' \
+                                                'the result of a timeout, or it could be a GitHub bug.' }] }]
+      elsif q.include?('p0: pullRequest(')
+        [200, {}, details_for(req)]
+      else
+        [200, {}, @gql]
+      end
+    end
+    events = run_watch
+    assert_equal 0, @status, @err
+    assert_includes events.map { |e| e['id'] }, 'gh:opened:6', 'the rest of the poll still runs'
+    assert_match(/resume PR detail fetch failed/, @err)
+    refute_match(/resume entry dropped/, @err, 'a typeless timeout is not proof the PR is gone')
+    assert next_state['backlog'], 'the gap is still open'
+    assert_equal [{ 'cursor' => 'CUR', 'target' => ago(500), 'detail_attempts' => 1 }],
+                 next_state.dig('resume', '5:comments'),
+                 'kept for another poll and counted toward RESUME_MAX_ATTEMPTS, not dropped on the first failure'
+  end
+
+  def test_a_resume_only_prs_forbidden_error_is_kept_for_retry_instead_of_dropped
+    # FORBIDDEN (for example, a SAML-protected org needing re-auth) is an
+    # unlisted type, not one of the types GitHub is known to use for "this
+    # really doesn't exist": it might clear up on its own, so it must not
+    # permanently drop the resume entry either.
+    write_state(base_state('prs' => { '5' => { 'head' => SHA_A, 'ci' => 'none' },
+                                      '6' => { 'head' => SHA_A, 'ci' => 'none' } },
+                           'resume' => { '5:comments' => [{ 'cursor' => 'CUR', 'target' => ago(500) }] },
+                           'backlog' => true))
+    @gql = graphql(open: [pr(number: 6, created: ago(10))])
+    @routes['POST /graphql'] = lambda do |req|
+      q = req.json['query']
+      if q.include?('p0: pullRequest(') && req.json['variables']['n0'] == 5
+        [200, {}, { 'errors' => [{ 'message' => 'Resource protected by organization SAML enforcement.',
+                                   'type' => 'FORBIDDEN' }] }]
+      elsif q.include?('p0: pullRequest(')
+        [200, {}, details_for(req)]
+      else
+        [200, {}, @gql]
+      end
+    end
+    events = run_watch
+    assert_equal 0, @status, @err
+    assert_includes events.map { |e| e['id'] }, 'gh:opened:6', 'the rest of the poll still runs'
+    assert_match(/resume PR detail fetch failed/, @err)
+    refute_match(/resume entry dropped/, @err, 'FORBIDDEN is not proof the PR is gone')
+    assert next_state['backlog'], 'the gap is still open'
+    assert_equal [{ 'cursor' => 'CUR', 'target' => ago(500), 'detail_attempts' => 1 }],
+                 next_state.dig('resume', '5:comments'),
+                 'kept for another poll and counted toward RESUME_MAX_ATTEMPTS, not dropped on the first failure'
+  end
+
   def test_drain_stuck_resume_still_drains_a_closed_or_merged_pr
     # Comments and reviews still in the gap (often made just before the
     # merge) must not be lost just because the PR is no longer OPEN --
