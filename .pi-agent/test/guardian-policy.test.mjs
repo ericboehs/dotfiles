@@ -78,19 +78,42 @@ test("prose: a worktree gitdir pointer must resolve back to <root>/.git; --show-
 
 test("prose: the gitdir resolution check requires <gitdir>/gitdir to exactly equal <root>/.git, not merely contain it", () => {
   // A fake pointer at main/.git/worktrees/wtA has a `gitdir` file that
-  // holds that same string -- `main/.git/worktrees/wtA/.git` does NOT
-  // contain the victim worktree's `<root>/.git` as a substring either way
-  // round, but a *substring* match (the old wording) is still the wrong
-  // test: e.g. `<root>/.git` could appear inside a longer, attacker-
+  // holds wtA's own root, not that path itself -- `<wtA root>/.git` does
+  // NOT contain the victim worktree's `<root>/.git` as a substring either
+  // way round, but a *substring* match (the old wording) is still the
+  // wrong test: e.g. `<root>/.git` could appear inside a longer, attacker-
   // controlled path. Exact equality after resolving is the required check.
   assert.match(policy.policy, /`<gitdir>\/gitdir`, once resolved, must be exactly equal to \(not merely containing\) `<root>\/\.git`/);
   assert.doesNotMatch(policy.policy, /`<gitdir>\/gitdir` containing `<root>\/\.git`/);
   assert.match(policy.policy, /git worktree list --porcelain/);
 });
 
+test("prose: the worktree-list check requires a `worktree <root>` line exactly equal to the resolved root, not a substring match", () => {
+  // `<root>` merely "appearing in" `git worktree list --porcelain` (the old
+  // wording) lets `~/tmp/wt-a` match a listed `~/tmp/wt-ab` -- a `worktree
+  // <root>` *line* that is *exactly* the resolved root is the required check.
+  assert.match(policy.policy, /a `worktree <root>` line exactly equal to the resolved root must appear in `git worktree list --porcelain`/);
+  assert.doesNotMatch(policy.policy, /`<root>` must appear in `git worktree list --porcelain`/);
+});
+
+test("prose: the gitdir/worktree-list requirement is its own sentence, not buried inside the proof-by-itself aside", () => {
+  // The rule used to sit inside an existing `-- ... --` aside with a colon
+  // added mid-aside ("...not proof by itself: ... -- not merely by reading
+  // ... -- is task-scoped development"), which the guardian model could
+  // misparse. "Required check: X, or Y." as its own sentence is unambiguous.
+  assert.match(
+    policy.policy,
+    /Required check: `<gitdir>\/gitdir`, once resolved, must be exactly equal to \(not merely containing\) `<root>\/\.git`, or a `worktree <root>` line exactly equal to the resolved root must appear in `git worktree list --porcelain`/
+  );
+});
+
 test("prose: the coop-worker worktree exception is aligned with the rev-parse requirement, not just a bare read confirmation", () => {
   assert.doesNotMatch(policy.policy, /confirms the gitdir pointer, with no need to have witnessed/);
   assert.match(policy.policy, /confirms the gitdir pointer resolves back as required above/);
+});
+
+test("prose: the coop-worker sentence references the exact-equality gitdir/worktree-list check, not a looser one", () => {
+  assert.match(policy.policy, /plus the exact-equality gitdir\/worktree-list check/);
 });
 
 test("prose: a .git file the session itself wrote is never proof of a worktree", () => {
