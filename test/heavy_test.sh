@@ -110,6 +110,18 @@ override_slots 2> "$dir/err6"
 assert_eq 'out-of-range (>100) min_idle falls back to the current value' 25 "$min_idle"
 assert_match 'out-of-range min_idle warns once' 'ignoring out-of-range' "$(cat "$dir/err6")"
 
+# An expired override with an out-of-range (>100) min_idle must not warn
+# either -- same bug as the floor warning above (fixed in 98d965a for that
+# warning only): this one used to fire before the expiry check even ran,
+# describing a range check that was never actually applied.
+printf '3 %s 150\n' "$past" > "$dir/slots"
+idle_min_ignored_warned=
+min_idle=25
+slots=2
+override_slots 2> "$dir/err7" || true
+assert_eq 'expired out-of-range override does not change min_idle' 25 "$min_idle"
+assert_no_match 'expired override does not warn about an out-of-range min_idle' 'ignoring out-of-range' "$(cat "$dir/err7")"
+
 if [ "$failures" -eq 0 ]; then
   echo "heavy_test.sh: all assertions passed"
 else

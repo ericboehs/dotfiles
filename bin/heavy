@@ -106,7 +106,7 @@ override_msg=""
 override_slots() {
   override_msg=""
   slots_overridden=
-  local n until idle_min now applied
+  local n until idle_min now applied idle_min_overlarge
   [ -r "$dir/slots" ] || return
   read -r n until idle_min < "$dir/slots" 2>/dev/null || [ -n "${n:-}" ] || return
   case "$n$until${idle_min:-0}" in *[!0-9]*|"") return ;; esac
@@ -119,14 +119,17 @@ override_slots() {
   # unsatisfiable -- commands would wait up to the file's own 7-day cap
   # instead of ever starting. Ignoring the field falls back to min_idle's
   # own default/env value, same as a 2-field file with no idle_min at all.
+  idle_min_overlarge=
   if [ -n "${idle_min:-}" ]; then
     case "$idle_min" in ????*) idle_min= ;; esac
     if [ -n "$idle_min" ] && [ "$idle_min" -gt 100 ]; then
+      # Don't warn yet (see below): clearing idle_min here is needed so a
+      # bad value never reaches the floor check or min_idle, but an expired
+      # file or one HEAVY_MIN_IDLE already overrides must never warn about a
+      # range check that was never actually applied -- the same bug fixed
+      # for the floor warning below. Remember the bad value for that message.
+      idle_min_overlarge=$idle_min
       idle_min=
-    fi
-    if [ -z "$idle_min" ] && [ -z "$idle_min_ignored_warned" ]; then
-      echo "heavy: ignoring out-of-range min_idle in $dir/slots (must be 0-100)" >&2
-      idle_min_ignored_warned=1
     fi
   fi
   now=$(date +%s)
@@ -140,6 +143,15 @@ override_slots() {
     slots=$n
     applied=1
     slots_overridden=1
+  fi
+  if [ -z "${HEAVY_MIN_IDLE:-}" ] && [ -n "$idle_min_overlarge" ] && [ -z "$idle_min_ignored_warned" ]; then
+    # Checked here (not where idle_min_overlarge was set above) so an
+    # expired file, or HEAVY_MIN_IDLE already set in the environment, never
+    # warns about an out-of-range value that was never actually applied --
+    # the file's min_idle is simply ignored and min_idle falls back to its
+    # own default/env value either way.
+    echo "heavy: ignoring out-of-range min_idle in $dir/slots (must be 0-100)" >&2
+    idle_min_ignored_warned=1
   fi
   if [ -z "${HEAVY_MIN_IDLE:-}" ] && [ -n "${idle_min:-}" ]; then
     # Only the slot brake is protected against a huge value above (clamp_slots'
