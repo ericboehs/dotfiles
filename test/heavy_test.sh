@@ -133,6 +133,19 @@ override_slots 2> "$dir/err8"
 assert_eq 'a 4-digit min_idle falls back to the current value' 25 "$min_idle"
 assert_match 'a 4-digit min_idle warns too' 'ignoring out-of-range' "$(cat "$dir/err8")"
 
+# A zero-padded idle_min ("0050", 4 characters) is the in-range value 50,
+# not an out-of-range one: the length check (the same crude glob clamp_slots
+# uses) must strip leading zeros first, or this warns and falls back to the
+# current value even though 50 is perfectly valid.
+printf '3 %s 0050\n' "$future" > "$dir/slots"
+idle_min_ignored_warned=
+idle_min_floored_warned=
+min_idle=25
+slots=2
+override_slots 2> "$dir/err8b"
+assert_eq 'a zero-padded in-range min_idle is unchanged (leading zeros stripped)' 50 "$min_idle"
+assert_no_match 'a zero-padded in-range min_idle does not warn' 'ignoring out-of-range' "$(cat "$dir/err8b")"
+
 # HEAVY_MIN_IDLE already set in the environment must suppress the
 # out-of-range warning too, the same as it does for the floor warning above.
 HEAVY_MIN_IDLE=30

@@ -106,7 +106,7 @@ override_msg=""
 override_slots() {
   override_msg=""
   slots_overridden=
-  local n until idle_min now applied idle_min_overlarge
+  local n until idle_min now applied idle_min_overlarge idle_min_zeros idle_min_digits
   [ -r "$dir/slots" ] || return
   read -r n until idle_min < "$dir/slots" 2>/dev/null || [ -n "${n:-}" ] || return
   case "$n$until${idle_min:-0}" in *[!0-9]*|"") return ;; esac
@@ -121,7 +121,18 @@ override_slots() {
   # own default/env value, same as a 2-field file with no idle_min at all.
   idle_min_overlarge=
   if [ -n "${idle_min:-}" ]; then
-    case "$idle_min" in ????*) idle_min_overlarge=$idle_min; idle_min= ;; esac
+    # The length check below is the same crude glob clamp_slots uses, so it
+    # must run on the value with leading zeros stripped first: "0050" is
+    # 4 characters (matching ????*) but is the in-range value 50, not an
+    # out-of-range one -- without stripping, a zero-padded idle_min warned
+    # and fell back to the current value even though it was perfectly valid.
+    idle_min_zeros=${idle_min%%[!0]*}
+    idle_min_digits=${idle_min#"$idle_min_zeros"}
+    [ -n "$idle_min_digits" ] || idle_min_digits=0
+    case "$idle_min_digits" in
+      ????*) idle_min_overlarge=$idle_min; idle_min= ;;
+      *) idle_min=$idle_min_digits ;;
+    esac
     if [ -n "$idle_min" ] && [ "$idle_min" -gt 100 ]; then
       # Don't warn yet (see below): clearing idle_min here is needed so a
       # bad value never reaches the floor check or min_idle, but an expired
