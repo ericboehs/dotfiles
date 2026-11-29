@@ -58,19 +58,33 @@ test("prose: merely mentioning or quoting screencapture (reports, heredocs, grep
   assert.match(policy.policy, /is not a capture and is not covered by this rule/);
 });
 
-test("prose: a worktree gitdir pointer must resolve back to <root>/.git, checked with git rev-parse --show-toplevel against the resolved root, not just read", () => {
+test("prose: a worktree gitdir pointer must resolve back to <root>/.git; --show-toplevel alone proves nothing", () => {
   // `git -C <root> rev-parse --git-common-dir` prints the *main* repo's
   // .git, not <root>/.git -- a crafted .git file pointing at any real
-  // worktrees/X dir would pass that command. --show-toplevel must equal
-  // the resolved root instead.
+  // worktrees/X dir would pass that command. But --show-toplevel is no
+  // better: when <root>/.git is a file, git takes the work tree to be the
+  // folder holding that file, so a fake pointer at another worktree's
+  // gitdir (or a different repo's .git) *also* makes --show-toplevel print
+  // <root>. --show-toplevel equaling the resolved root is prose context,
+  // not the check that rejects a fake pointer -- the gitdir-equality
+  // clause below is.
   assert.match(policy.policy, /resolves back to `<root>\/\.git`/);
   assert.match(policy.policy, /git -C <root> rev-parse --show-toplevel/);
   assert.match(policy.policy, /equaling the resolved root/);
+  assert.match(policy.policy, /is not proof by itself/);
+  assert.match(policy.policy, /still makes `--show-toplevel` print `<root>`/);
   assert.doesNotMatch(policy.policy, /checked with `git -C <root> rev-parse --git-common-dir`/);
 });
 
-test("prose: the gitdir resolution check also requires the gitdir file or worktree list to confirm root", () => {
-  assert.match(policy.policy, /`<gitdir>\/gitdir` containing `<root>\/\.git`/);
+test("prose: the gitdir resolution check requires <gitdir>/gitdir to exactly equal <root>/.git, not merely contain it", () => {
+  // A fake pointer at main/.git/worktrees/wtA has a `gitdir` file that
+  // holds that same string -- `main/.git/worktrees/wtA/.git` does NOT
+  // contain the victim worktree's `<root>/.git` as a substring either way
+  // round, but a *substring* match (the old wording) is still the wrong
+  // test: e.g. `<root>/.git` could appear inside a longer, attacker-
+  // controlled path. Exact equality after resolving is the required check.
+  assert.match(policy.policy, /`<gitdir>\/gitdir`, once resolved, must be exactly equal to \(not merely containing\) `<root>\/\.git`/);
+  assert.doesNotMatch(policy.policy, /`<gitdir>\/gitdir` containing `<root>\/\.git`/);
   assert.match(policy.policy, /git worktree list --porcelain/);
 });
 
