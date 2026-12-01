@@ -1924,6 +1924,40 @@ class GhWatchTest < Minitest::Test
     refute next_state['backlog']
   end
 
+  def test_a_successful_drain_page_clears_a_previously_recorded_first_failed_at
+    # A segment that failed with an unknown/typeless error earlier picks up
+    # 'attempts' and 'first_failed_at' (see
+    # test_a_graphql_errors_response_with_no_type_during_a_drain_counts_as_a_failed_page
+    # above). Nothing asserted that a later successful page clears both --
+    # drain_backlog replaces the segment with a fresh {cursor, target} hash
+    # (or drops it entirely once the gap is fully drained) on success, but a
+    # change that instead merged onto the old hash -- leaving a stale
+    # first_failed_at around to start the RESUME_GIVE_UP_AGE clock again on
+    # the next, unrelated failure -- would pass silently without this.
+    write_state(base_state('prs' => { '5' => { 'head' => SHA_A, 'ci' => 'none' } },
+                           'resume' => { '5:comments' => [{ 'cursor' => 'CUR', 'target' => ago(500),
+                                                             'attempts' => 3, 'first_failed_at' => ago(7200) }] },
+                           'backlog' => true))
+    @gql = graphql(open: [pr(number: 5)])
+    @routes['POST /graphql'] = lambda do |req|
+      q = req.json['query']
+      if q.include?('comments(last: 50')
+        [200, {}, { 'data' => { 'repository' => { 'pullRequest' => {
+          'comments' => { 'pageInfo' => { 'hasPreviousPage' => false, 'startCursor' => nil },
+                          'nodes' => [comment(701, 'bob', ago(400))] }
+        } }, 'rateLimit' => { 'cost' => 1, 'remaining' => 1 } } }]
+      elsif q.include?('p0: pullRequest(')
+        [200, {}, details_for(req)]
+      else
+        [200, {}, @gql]
+      end
+    end
+    events = run_watch
+    assert_equal 0, @status, @err
+    assert_equal ['gh:comment:701'], events.map { |e| e['id'] }
+    refute next_state.key?('resume'), 'the gap finished draining, taking its attempts/first_failed_at with it'
+  end
+
   def test_a_forbidden_graphql_error_during_a_drain_keeps_the_segment_within_minutes_even_at_the_attempt_limit
     # FORBIDDEN (for example, a SAML-protected org needing re-auth) is an
     # unlisted type, not proven permanent the way NOT_FOUND/
@@ -1991,6 +2025,96 @@ class GhWatchTest < Minitest::Test
     assert_match(/failed #{GhWatch::RESUME_MAX_ATTEMPTS} times in a row; giving up/, @err)
     refute next_state.key?('resume'), 'the segment is dropped once both the attempt and time thresholds are reached'
     refute next_state['backlog']
+  end
+
+  def test_attempts_at_the_limit_with_first_failed_at_23h_old_does_not_give_up_yet
+    # Mirrors test_a_typeless_graphql_error_during_a_drain_gives_up_after_max_attempts_and_24h
+    # above but one hour short: attempts is already at RESUME_MAX_ATTEMPTS and
+    # first_failed_at is old, but only 23 hours old, not 24 -- give_up
+    # requires both thresholds crossed together, so this poll must still
+    # count the attempt and keep the segment, not give up on the attempt
+    # count alone.
+    write_state(base_state('prs' => { '5' => { 'head' => SHA_A, 'ci' => 'none' } },
+                           'resume' => { '5:comments' => [{ 'cursor' => 'CUR', 'target' => ago(500),
+                                                             'attempts' => GhWatch::RESUME_MAX_ATTEMPTS,
+                                                             'first_failed_at' => ago(23 * 60 * 60) }] },
+                           'backlog' => true))
+    @gql = graphql(open: [pr(number: 5)])
+    @routes['POST /graphql'] = lambda do |req|
+      q = req.json['query']
+      if q.include?('comments(last: 50')
+        [200, {}, { 'errors' => [{ 'message' => 'Something went wrong while executing your query. This may be ' \
+                                                'the result of a timeout, or it could be a GitHub bug.' }] }]
+      elsif q.include?('p0: pullRequest(')
+        [200, {}, details_for(req)]
+      else
+        [200, {}, @gql]
+      end
+    end
+    events = run_watch
+    assert_equal 0, @status, @err
+    assert_empty events
+    refute_match(/giving up/, @err, 'attempts is at the limit but first_failed_at is not 24h old yet')
+    assert next_state['backlog'], 'the gap is still open'
+    segments = next_state.dig('resume', '5:comments')
+    assert_equal 1, segments.size
+    assert_equal GhWatch::RESUME_MAX_ATTEMPTS + 1, segments[0]['attempts']
+    assert_equal ago(23 * 60 * 60), segments[0]['first_failed_at'], 'the original first_failed_at is kept, not reset to now'
+  end
+
+  def test_an_error_type_switching_between_unknown_and_known_toggles_first_failed_at
+    # Each poll's error type can differ from the last (a transient, typeless
+    # timeout one poll, a confirmed NOT_FOUND the next): a known-permanent
+    # error must drop any first_failed_at a prior unknown error recorded (it
+    # needs no time wait -- see the 'known' comment in drain_backlog), and a
+    # later unknown error must restart the clock rather than reuse the one a
+    # known error already deleted.
+    state = base_state('prs' => { '5' => { 'head' => SHA_A, 'ci' => 'none' } },
+                       'resume' => { '5:comments' => [{ 'cursor' => 'CUR', 'target' => ago(500) }] },
+                       'backlog' => true)
+    @gql = graphql(open: [pr(number: 5)])
+    error_body = nil
+    @routes['POST /graphql'] = lambda do |req|
+      q = req.json['query']
+      if q.include?('comments(last: 50')
+        [200, {}, error_body]
+      elsif q.include?('p0: pullRequest(')
+        [200, {}, details_for(req)]
+      else
+        [200, {}, @gql]
+      end
+    end
+
+    # Poll 1: a typeless (unknown) error records first_failed_at.
+    error_body = { 'errors' => [{ 'message' => 'Something went wrong while executing your query.' }] }
+    write_state(state)
+    run_watch
+    assert_equal 0, @status, @err
+    segment = next_state.dig('resume', '5:comments').first
+    assert_equal 1, segment['attempts']
+    assert_equal NOW.iso8601, segment['first_failed_at']
+    state = next_state
+
+    # Poll 2: a known-permanent NOT_FOUND error drops first_failed_at even
+    # though attempts is still well under RESUME_MAX_ATTEMPTS.
+    error_body = { 'errors' => [{ 'message' => 'Could not resolve to a PullRequest.', 'type' => 'NOT_FOUND' }] }
+    write_state(state)
+    run_watch
+    assert_equal 0, @status, @err
+    segment = next_state.dig('resume', '5:comments').first
+    assert_equal 2, segment['attempts']
+    refute segment.key?('first_failed_at'), 'a known-permanent error needs no time wait, so the clock is dropped'
+    state = next_state
+
+    # Poll 3: back to an unknown error -- the clock restarts rather than
+    # reusing the first_failed_at a known error already deleted.
+    error_body = { 'errors' => [{ 'message' => 'Something went wrong while executing your query.' }] }
+    write_state(state)
+    run_watch
+    assert_equal 0, @status, @err
+    segment = next_state.dig('resume', '5:comments').first
+    assert_equal 3, segment['attempts']
+    assert_equal NOW.iso8601, segment['first_failed_at'], 'the clock restarts instead of staying cleared'
   end
 
   def test_a_failed_second_page_during_a_drain_advances_past_the_good_first_page

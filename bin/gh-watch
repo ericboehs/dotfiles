@@ -377,7 +377,7 @@ module GhWatch
       # were confirmed deleted instead of raising on a response GitHub itself
       # flagged as an error. Before the Array(...).grep(Hash) filter was
       # added, any non-empty `errors` raised regardless of shape.
-      raise ApiError.new('POST', URI(url).path, status, 'graphql: malformed errors') if Array(json['errors']).any? && errs.empty?
+      raise ApiError.new('POST', URI(url).path, status, 'graphql: malformed errors') if !Array(json['errors']).empty? && errs.empty?
 
       # HTTP 200 with neither `errors` nor a `data` object is not a GraphQL
       # `errors` response at all -- it's a malformed/unexpected reply (seen
