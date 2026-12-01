@@ -109,6 +109,7 @@ slots=2
 override_slots 2> "$dir/err6"
 assert_eq 'out-of-range (>100) min_idle falls back to the current value' 25 "$min_idle"
 assert_match 'out-of-range min_idle warns once' 'ignoring out-of-range' "$(cat "$dir/err6")"
+assert_match 'out-of-range min_idle warning prints the raw bad value' 'was 150' "$(cat "$dir/err6")"
 
 # An expired override with an out-of-range (>100) min_idle must not warn
 # either -- same bug as the floor warning above (fixed in 98d965a for that
@@ -132,6 +133,7 @@ slots=2
 override_slots 2> "$dir/err8"
 assert_eq 'a 4-digit min_idle falls back to the current value' 25 "$min_idle"
 assert_match 'a 4-digit min_idle warns too' 'ignoring out-of-range' "$(cat "$dir/err8")"
+assert_match 'a 4-digit min_idle warning prints the raw bad value' 'was 1000' "$(cat "$dir/err8")"
 
 # A zero-padded idle_min ("0050", 4 characters) is the in-range value 50,
 # not an out-of-range one: the length check (the same crude glob clamp_slots
@@ -145,6 +147,18 @@ slots=2
 override_slots 2> "$dir/err8b"
 assert_eq 'a zero-padded in-range min_idle is unchanged (leading zeros stripped)' 50 "$min_idle"
 assert_no_match 'a zero-padded in-range min_idle does not warn' 'ignoring out-of-range' "$(cat "$dir/err8b")"
+
+# A zero-padded slots count in the file ("0003", 4 characters) is the
+# in-range value 3, not something clamp_slots' ????* length glob should
+# treat as out-of-range (it reads `slots`, set from `n` here): without
+# stripping leading zeros the same way idle_min already is, clamp_slots
+# would wrongly clamp 3 down to ncpu and warn about it on the next pass.
+printf '0003 %s\n' "$future" > "$dir/slots"
+min_idle=25
+slots=2
+override_slots 2> "$dir/err8c"
+assert_eq 'a zero-padded in-range slots count is unchanged (leading zeros stripped)' 3 "$slots"
+assert_no_match 'a zero-padded in-range slots count does not warn' 'clamped' "$(cat "$dir/err8c")"
 
 # HEAVY_MIN_IDLE already set in the environment must suppress the
 # out-of-range warning too, the same as it does for the floor warning above.
