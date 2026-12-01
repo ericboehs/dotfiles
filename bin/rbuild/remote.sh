@@ -12,7 +12,8 @@ esac
 SSH=(ssh -o ClearAllForwardings=yes -o ConnectTimeout=5 -o BatchMode=yes)
 mkdir -p "$LOCKS"
 
-slots_for() { case $1 in gfew) echo 2 ;; coop) echo 1 ;; *) echo 0 ;; esac; }
+# coop gets a second slot while gfew is unreachable (GFEW_DOWN, set by pick_host when it finds gfew down).
+slots_for() { case $1 in gfew) echo 2 ;; coop) echo "${GFEW_DOWN:+2}" | grep . || echo 1 ;; *) echo 0 ;; esac; }
 
 take_slot() {
   local host=$1 n
@@ -40,6 +41,7 @@ pick_host() {
     [ "$h" = local ] && return
     if take_slot "$h"; then
       if reachable "$h"; then HOST=$h; return; fi
+      [ "$h" = gfew ] && GFEW_DOWN=1
       rm -rf "$HELD"; HELD=
     fi
   done
