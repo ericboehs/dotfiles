@@ -2,10 +2,8 @@ collections:
   wiki:
     path: /Users/ericboehs/Library/Mobile Documents/iCloud~md~obsidian/Documents/Vault
     pattern: "**/*.md"
-    # pi sessions are indexed from ~/.pi/session-md (sessions collection); the
-    # wiki copies doubled every re-embed of a live session. 2026-10-22.
     ignore:
-      - "AI Sessions/*-pi.md"
+      - AI Sessions/*-pi.md
     context:
       "": "Eric's personal knowledge base: daily journals, home and shop projects, solar, plus VA/Oddball work notes"
       eert: "VA EERT team (Engineering Excellence Response Team) work notes: engineering, platform tooling, developer experience"
@@ -41,17 +39,20 @@ collections:
     path: /Users/ericboehs/Code/va.ghe.com/software/veterans-identification-card-vic-code
     pattern: "**/*.md"
     context:
-      "": "Veterans Identification Card (VIC) code repo docs"
+      "": Veterans Identification Card (VIC) code repo docs
   va-fraud-engine:
     path: /Users/ericboehs/Code/va.ghe.com/software/identity-fraud-engine
     pattern: "**/*.md"
     context:
-      "": "Identity fraud engine repo docs"
+      "": Identity fraud engine repo docs
   va-vets-api:
     path: /Users/ericboehs/Code/va.ghe.com/software/vets-api
     pattern: "**/*.md"
     context:
       "": "vets-api Rails codebase: VA backend services, modules, docs"
+  memory:
+    path: /Users/ericboehs/.local/share/pi-memory
+    pattern: "**/*.md"
 models:
   embed: hf:ggml-org/embeddinggemma-300M-GGUF/embeddinggemma-300M-Q8_0.gguf
   generate: hf:tobil/qmd-query-expansion-1.7B-gguf/qmd-query-expansion-1.7B-q4_k_m.gguf
