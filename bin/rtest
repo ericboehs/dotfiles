@@ -1,0 +1,44 @@
+#!/bin/bash
+# rtest COMMAND [args...]: a Ruby-side command from this worktree's root, off e14 when it can be.
+#   rtest bin/test [files...]   gfew, then coop, then local. The copy there has no .git, so a few
+#                               tests can't pass remotely (comment budget, iOS checks...): every test
+#                               FILE that fails remotely is rerun locally, and only the local result
+#                               counts for those files.
+#   rtest bin/contract ...      always local (goldens record macOS launchd state and host settings).
+# Local bundles are the lane rules': the botsun checkout's for bin/test, the neutral one for contract.
+# See bin/rbuild/remote.sh for what gfew and coop need set up to be usable as build hosts.
+set -uo pipefail
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/rbuild
+source "$here/remote.sh"
+root=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "rtest: not in a git worktree" >&2; exit 2; }
+name=$(basename "$root")
+[ $# -gt 0 ] || { sed -n '2,9p' "$0"; exit 2; }
+
+run_local() {
+  cd "$root"
+  case $1 in bin/contract) export BUNDLE_PATH=${BUNDLE_PATH:-/tmp/botsun-neutral-bundle} ;;
+             *) export BUNDLE_PATH=${BUNDLE_PATH:-$HOME/Code/github.com/ericboehs/botsun/.bundle/bundle} ;; esac
+  nice -n 10 "$@"
+}
+
+if [ "$1" != bin/test ]; then echo "rtest: local" >&2; run_local "$@"; exit $?; fi
+
+pick_host ${RTEST_HOST:-gfew coop} local
+host=$HOST
+echo "rtest: $host" >&2
+[ "$host" = local ] && { run_local "$@"; exit $?; }
+sync_to "$host" "$root" "$name" || { echo "rtest: sync to $host failed, running locally" >&2; rm -rf "${HELD:-/x}"; run_local "$@"; exit $?; }
+args=$(printf '%q ' "$@")
+out=$(mktemp)
+"${SSH[@]}" "$host" "$(remote_env "$host") cd ~/tmp/rcargo/$name && \$SHELL -lc 'nice -n 5 $args'; s=\$?; \
+  echo '--- failed tests'; cat tmp/test-run/s0/*.log 2>/dev/null | grep -hoE '^[A-Z][A-Za-z0-9]+Test#test_[A-Za-z0-9_?!]+' | sort -u; exit \$s" \
+  2>/dev/null | tee "$out" | sed '/^--- failed tests$/,$d'
+rc=${PIPESTATUS[0]}
+rm -rf "${HELD:-/x}"; HELD=
+classes=$(sed -n '/^--- failed tests$/,$p' "$out" | sed 1d | cut -d'#' -f1 | sort -u)
+rm -f "$out"
+if [ -z "$classes" ]; then exit "$rc"; fi
+files=$(cd "$root" && for c in $classes; do grep -rlE "^\s*class ${c}\b" test --include='*.rb' | head -1; done | sort -u)
+echo "rtest: $(echo "$classes" | wc -w | tr -d ' ') class(es) failed on $host; rerunning locally: $(echo $files)" >&2
+[ -n "$files" ] || exit 1
+run_local bin/test $files

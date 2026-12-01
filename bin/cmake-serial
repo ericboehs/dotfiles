@@ -1,0 +1,9 @@
+#!/bin/bash
+# cmake with any `--parallel N` forced to 1 (espeak-ng's data build races under parallel make).
+# Copy this to ~/bin/cmake-serial on gfew: bin/rbuild/remote.sh points gfew's CMAKE env var at it.
+args=(); skip=
+for a in "$@"; do
+  if [ -n "$skip" ]; then skip=; continue; fi
+  case $a in --parallel) args+=(--parallel 1); skip=1;; --parallel=*) args+=(--parallel 1);; *) args+=("$a");; esac
+done
+exec /opt/homebrew/bin/cmake "${args[@]}"

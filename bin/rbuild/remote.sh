@@ -1,0 +1,66 @@
+# Sourced by rcargo and rtest. Picks a build host with a free slot and syncs the worktree there.
+#   gfew: 2 slots (M5 Pro, 18 cores; no Ruby bundle) — cargo only. Needs on gfew: `brew install
+#     cmake`, ~/bin/cmake-serial (copy of this repo's bin/cmake-serial), and ~/.cache/botsun-bundle
+#     and ~/.cache/botsun-neutral-bundle copied over from e14.
+#   coop: 1 slot (i5, 12 threads; has Botsun's Ruby bundle) — cargo, Ruby tests, contract replay
+#   local: e14, through `heavy` (its own slots)
+# A slot is a lock dir $LOCKS/<host>.<n> holding the owner's pid; a dead pid's lock is stale.
+case "$(uname)" in
+  Darwin) LOCKS=$HOME/Library/Caches/rbuild/locks ;;
+  *) LOCKS=${XDG_CACHE_HOME:-$HOME/.cache}/rbuild/locks ;;
+esac
+SSH=(ssh -o ClearAllForwardings=yes -o ConnectTimeout=5 -o BatchMode=yes)
+mkdir -p "$LOCKS"
+
+slots_for() { case $1 in gfew) echo 2 ;; coop) echo 1 ;; *) echo 0 ;; esac; }
+
+take_slot() {
+  local host=$1 n
+  for n in $(seq 1 "$(slots_for "$host")"); do
+    local d="$LOCKS/$host.$n"
+    if [ -d "$d" ] && ! kill -0 "$(cat "$d/pid" 2>/dev/null)" 2>/dev/null; then rm -rf "$d"; fi
+    if mkdir "$d" 2>/dev/null; then
+      echo $$ > "$d/pid"
+      HELD=$d
+      trap 'rm -rf "$HELD"' EXIT INT TERM HUP
+      return 0
+    fi
+  done
+  return 1
+}
+
+reachable() { "${SSH[@]}" "$1" true 2>/dev/null; }
+
+# pick_host CANDIDATES...: sets HOST to the first reachable host with a free slot (holding it in
+# HELD until exit), else "local". Not for $(...): the slot's trap would fire when the subshell ends.
+pick_host() {
+  local h
+  HOST=local
+  for h in "$@"; do
+    [ "$h" = local ] && return
+    if take_slot "$h"; then
+      if reachable "$h"; then HOST=$h; return; fi
+      rm -rf "$HELD"; HELD=
+    fi
+  done
+}
+
+sync_to() {
+  local host=$1 root=$2 name=$3
+  "${SSH[@]}" "$host" "mkdir -p tmp/rcargo/$name" || return 1
+  rsync -a --delete --exclude target --exclude .git --exclude tmp --exclude node_modules --exclude ios/build \
+    --exclude .bundle "$root/" "$host:tmp/rcargo/$name/"
+}
+
+# The env a remote command starts with: lane cargo settings, the host's native-build fixes, Ruby's bundle.
+remote_env() {
+  local host=$1 pass="" v
+  for v in CONTRACT_FRONT CONTRACT_STRICT COMMENT_BUDGET_BASE TESTOPTS; do
+    [ -n "${!v:-}" ] && pass="$pass $v=$(printf '%q' "${!v}")"
+  done
+  local common="ulimit -n 10240 2>/dev/null; export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only$pass;"
+  case $host in
+    gfew) echo "$common export CMAKE=\$HOME/bin/cmake-serial BUNDLE_PATH=\$HOME/.cache/botsun-bundle;" ;;
+    coop) echo "$common export PATH=\$HOME/.local/opt/cmake/bin:\$PATH CMAKE_BUILD_PARALLEL_LEVEL=1 LIBCLANG_PATH=\$HOME/tmp/spikes/voice-s3/clang-venv/lib/python3.14/site-packages/clang/native BINDGEN_EXTRA_CLANG_ARGS=-I/usr/lib/gcc/x86_64-linux-gnu/14/include BUNDLE_PATH=\$HOME/Code/github.com/ericboehs/botsun/.bundle/bundle;" ;;
+  esac
+}
