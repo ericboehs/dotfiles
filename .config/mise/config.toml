@@ -99,3 +99,4 @@ codex = { version = "0.163.0", backend = "aqua:openai/codex" }
 # own switch (AUBE_AUTO_INSTALL_PEERS=false) is ignored via install_env, since
 # mise runs aube in-process, so this is the scoped fix.
 "npm:@tobilu/qmd" = { version = "2.8.3", os = ["macos"], postinstall = 'find "$MISE_TOOL_INSTALL_PATH/node_modules/.bin" -mindepth 1 ! -name qmd -delete' }
+java = "temurin-21"
