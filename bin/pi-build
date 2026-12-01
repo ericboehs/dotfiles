@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# pi-build - build the upstream pi checkout that ~/.pi/agent/bin/pi runs.
+#
+# Usage:
+#   pi-build             build the checkout at its current commit
+#   pi-build REF         fetch, check out REF (branch, tag or sha), then build
+#   pi-build --offline   skip the online model-catalog step (see below)
+#
+# Environment:
+#   PI_CHECKOUT          the checkout (default ~/Code/github.com/earendil-works/pi)
+#   PI_BUILD_DATA_FROM   ssh host to copy the generated model catalog from when
+#                        it's missing here (default e14); its checkout must sit
+#                        at the same path and commit
+#
+# `npm run build` regenerates packages/ai's model catalog by calling each
+# provider's model API. On a network that blocks one of them (one 503 is enough,
+# the generator runs --strict) the build fails, so pi-build falls back to
+# `npm run build:offline`, which uses the catalog already on disk. A fresh clone
+# has no catalog (it's generated, not tracked), so the fallback first copies it
+# from PI_BUILD_DATA_FROM, but only from a checkout at the same commit: a catalog
+# from another commit can fail the schema check or describe models this build
+# doesn't know.
+set -euo pipefail
+
+checkout=${PI_CHECKOUT:-$HOME/Code/github.com/earendil-works/pi}
+data_host=${PI_BUILD_DATA_FROM:-e14}
+data_rel=packages/ai/src/providers/data
+offline=0
+ref=
+
+for arg in "$@"; do
+  case $arg in
+    --offline) offline=1 ;;
+    -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
+    -*) echo "pi-build: unknown option $arg" >&2; exit 2 ;;
+    *) ref=$arg ;;
+  esac
+done
+
+say() { printf 'pi-build: %s\n' "$*" >&2; }
+
+[ -d "$checkout/.git" ] || { say "no checkout at $checkout"; exit 1; }
+cd "$checkout"
+
+if [ -n "$ref" ]; then
+  git fetch -q origin
+  git checkout -q "$ref"
+fi
+commit=$(git rev-parse HEAD)
+say "building $(git log -1 --format='%h %s' "$commit")"
+
+npm ci --no-audit --no-fund
+
+# The catalog check fails on missing or stale files, so "present" is the bar here.
+have_catalog() { compgen -G "$data_rel/*.json" >/dev/null; }
+
+# ssh and rsync start in the remote home, so a checkout under $HOME is addressed
+# relative to it there (the user names differ between machines).
+remote_path=${checkout#"$HOME"/}
+
+copy_catalog() {
+  local remote_commit
+  remote_commit=$(ssh -o BatchMode=yes -o ConnectTimeout=8 "$data_host" \
+    git -C "'$remote_path'" rev-parse HEAD 2>/dev/null) || {
+    say "can't reach $data_host to copy the model catalog (a VPN can route it away)."
+    say "push it from there instead, then rerun with --offline:"
+    say "  rsync -a ~/$remote_path/$data_rel/ $(hostname -s):$remote_path/$data_rel/"
+    return 1; }
+  if [ "$remote_commit" != "$commit" ]; then
+    say "$data_host's checkout is at ${remote_commit:0:9}, not ${commit:0:9}; build that commit there first, or check it out here"
+    return 1
+  fi
+  mkdir -p "$data_rel"
+  rsync -a "$data_host:$remote_path/$data_rel/" "$data_rel/"
+  say "copied the model catalog from $data_host"
+}
+
+if [ "$offline" = 0 ] && npm run build; then
+  :
+else
+  [ "$offline" = 1 ] || say "online build failed; retrying with build:offline"
+  have_catalog || copy_catalog
+  npm run build:offline
+fi
+
+say "built: pi $(node packages/coding-agent/dist/bundle/cli.js --version)"

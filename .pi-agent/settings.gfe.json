@@ -29,11 +29,14 @@
     }
   },
   "packages": [
-    "git:github.com/ericboehs/pi-boehsline@82dcbc05c67e505eaa5aca95b64f366e39b3bdb5",
+    "git:github.com/ericboehs/pi-boehsline@1719006ce3777c66370dff7ca0ee0f4543f23dac",
     "git:github.com/ericboehs/pi-boehsline-va@93d3b9544232879b3f87ec24464b2a72e9cccac5",
     "git:github.com/ericboehs/agent-notify@3787106d66f79493d7301995e06c2e537c091a4f"
   ],
-  "lastChangelogVersion": "1.3.0",
+  "lastChangelogVersion": "1.5.0",
   "tuiMode": "fullscreen",
-  "fullscreenExitOutput": "resume-hint"
+  "fullscreenExitOutput": "resume-hint",
+  "extensionChangelogVersions": {
+    "{\"source\":\"git:github.com/ericboehs/pi-boehsline@82dcbc05c67e505eaa5aca95b64f366e39b3bdb5\",\"scope\":\"user\"}": "0.2.6"
+  }
 }

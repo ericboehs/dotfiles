@@ -1,0 +1,25 @@
+#!/bin/bash
+# rcargo [cargo args...]: cargo for this worktree's rust/ workspace, off e14.
+# Host order: gfew, then coop, then local (each host has slots; a busy host falls through).
+# CONTRACT_FRONT/CONTRACT_STRICT runs stay local: the goldens record macOS launchd state and host settings.
+# RCARGO_HOST=gfew|coop|local pins a host (still falls back to local if it is busy or down).
+# See bin/rbuild/remote.sh for what gfew and coop need set up to be usable as build hosts.
+set -uo pipefail
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/rbuild
+source "$here/remote.sh"
+root=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "rcargo: not in a git worktree" >&2; exit 2; }
+name=$(basename "$root")
+if [ -n "${RCARGO_HOST:-}" ]; then order=("$RCARGO_HOST" local)
+elif [ -n "${CONTRACT_FRONT:-}${CONTRACT_STRICT:-}" ]; then order=(local)
+else order=(gfew coop local); fi
+pick_host "${order[@]}"
+host=$HOST
+echo "rcargo: $host" >&2
+if [ "$host" = local ]; then
+  cd "$root/rust" && source "$here/cargo-env.sh"
+  [ -n "${CONTRACT_FRONT:-}${CONTRACT_STRICT:-}" ] && export BUNDLE_PATH=${BUNDLE_PATH:-/tmp/botsun-neutral-bundle}
+  nice -n 10 heavy cargo "$@"; exit $?
+fi
+sync_to "$host" "$root" "$name" || { echo "rcargo: sync to $host failed" >&2; exit 3; }
+args=$(printf '%q ' "$@")
+"${SSH[@]}" "$host" "$(remote_env "$host") cd ~/tmp/rcargo/$name/rust && \$SHELL -lc 'nice -n 5 cargo $args'"
