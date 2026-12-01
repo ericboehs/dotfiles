@@ -748,6 +748,24 @@ class GhWatchTest < Minitest::Test
     refute File.exist?(File.join(@state_dir, 'state.json.next'))
   end
 
+  def test_graphql_malformed_errors_array_fails_the_poll_instead_of_a_silent_success
+    # `errors` holding only a non-Hash entry (here a bare string) alongside a
+    # `data` Hash used to read as a silent success: `Array(json['errors']).
+    # grep(Hash)` filters the string out, leaving `errs` empty, so neither
+    # the errors branch nor the no-data check raises, and a null node inside
+    # the partial `data` would read as "gone" to a caller. GitHub flagging
+    # the response as an error at all must fail the poll, same as any other
+    # permanent/temporary GraphQL error -- not be silently treated as data.
+    write_state(base_state)
+    @routes['POST /graphql'] = lambda do |_req|
+      [200, {}, graphql.merge('errors' => ['something went wrong'])]
+    end
+    assert_empty run_watch
+    assert_equal 2, @status
+    assert_equal "gh-watch: POST /graphql -> 200 graphql: malformed errors\n", @err
+    refute File.exist?(File.join(@state_dir, 'state.json.next'))
+  end
+
   def test_graphql_no_data_response_for_a_resume_only_batch_fails_the_poll_instead_of_dropping_the_entry
     # Decision: a 'no data' response is a plain ApiError, not a GraphqlError,
     # so it is never eligible for any of the `e.is_a?(GraphqlError) &&
@@ -1409,8 +1427,10 @@ class GhWatchTest < Minitest::Test
     assert_empty events, 'nothing was actually fetched'
     assert_empty @err, 'a single failed attempt does not warn yet'
     assert next_state['backlog'], 'the gap is still open'
-    assert_equal [{ 'cursor' => 'CUR', 'target' => ago(500), 'attempts' => 1 }], next_state.dig('resume', '5:comments'),
-                 'an errors entry with no type is treated as permanent, exactly like any other bad page'
+    assert_equal [{ 'cursor' => 'CUR', 'target' => ago(500), 'attempts' => 1, 'first_failed_at' => NOW.iso8601 }],
+                 next_state.dig('resume', '5:comments'),
+                 'an errors entry with no type is treated as permanent, exactly like any other bad page, but (being ' \
+                 'typeless, not proven permanent) also starts the RESUME_GIVE_UP_AGE clock'
   end
 
   def test_a_rate_limited_graphql_error_during_a_drain_is_not_treated_as_permanent
@@ -1557,7 +1577,7 @@ class GhWatchTest < Minitest::Test
     assert_match(/resume PR detail fetch failed/, @err)
     refute_match(/resume entry dropped/, @err, 'a typeless timeout is not proof the PR is gone')
     assert next_state['backlog'], 'the gap is still open'
-    assert_equal [{ 'cursor' => 'CUR', 'target' => ago(500), 'detail_attempts' => 1 }],
+    assert_equal [{ 'cursor' => 'CUR', 'target' => ago(500), 'detail_attempts' => 1, 'detail_first_failed_at' => NOW.iso8601 }],
                  next_state.dig('resume', '5:comments'),
                  'kept for another poll and counted toward RESUME_MAX_ATTEMPTS, not dropped on the first failure'
   end
@@ -1589,23 +1609,24 @@ class GhWatchTest < Minitest::Test
     assert_match(/resume PR detail fetch failed/, @err)
     refute_match(/resume entry dropped/, @err, 'FORBIDDEN is not proof the PR is gone')
     assert next_state['backlog'], 'the gap is still open'
-    assert_equal [{ 'cursor' => 'CUR', 'target' => ago(500), 'detail_attempts' => 1 }],
+    assert_equal [{ 'cursor' => 'CUR', 'target' => ago(500), 'detail_attempts' => 1, 'detail_first_failed_at' => NOW.iso8601 }],
                  next_state.dig('resume', '5:comments'),
                  'kept for another poll and counted toward RESUME_MAX_ATTEMPTS, not dropped on the first failure'
   end
 
-  def test_a_resume_only_prs_detail_fetch_giving_up_drops_the_entry_for_an_open_but_quiet_pr
+  def test_a_resume_only_prs_typeless_timeout_five_failures_within_minutes_keep_the_entry
     # PR 5 is still OPEN but quiet (updated well before @qsince), so it's in
     # `open` (full_query's heads list) but excluded from open_numbers --
     # exactly the case drain_stuck_resumes cannot reach (it is only given
     # resume_numbers - open.map(:number), and 5 IS in that list, since it's
-    # in `open`). Without record_detail_failure dropping the entry itself
-    # at the limit, "giving up" never actually gives up: later polls keep
-    # retrying and `backlog` stays true, forcing a full query forever.
-    write_state(base_state('prs' => { '5' => { 'head' => SHA_A, 'ci' => 'none' } },
-                           'resume' => { '5:comments' => [{ 'cursor' => 'CUR', 'target' => ago(500),
-                                                             'detail_attempts' => 4 }] },
-                           'backlog' => true))
+    # in `open`). An unknown/typeless error is not proven permanent, so even
+    # once attempts reaches RESUME_MAX_ATTEMPTS it must not give up until
+    # RESUME_GIVE_UP_AGE of real time has also passed: an outage or SAML
+    # lapse that clears up within minutes (GHWATCH_TEST_NOW never advances
+    # across these calls) must not lose the gap for good.
+    state = base_state('prs' => { '5' => { 'head' => SHA_A, 'ci' => 'none' } },
+                       'resume' => { '5:comments' => [{ 'cursor' => 'CUR', 'target' => ago(500) }] },
+                       'backlog' => true)
     @gql = graphql(open: [pr(number: 5, updated: ago(5000))])
     @routes['POST /graphql'] = lambda do |req|
       q = req.json['query']
@@ -1616,50 +1637,31 @@ class GhWatchTest < Minitest::Test
         [200, {}, @gql]
       end
     end
-    events = run_watch
-    assert_equal 0, @status, @err
-    assert_empty events
-    assert_match(/failed 5 times in a row; giving up/, @err)
-    refute next_state.key?('resume'),
-           'an open-but-quiet PR at the attempt limit must actually give up and drop the entry'
-    refute next_state['backlog'], 'nothing left to resume, so the forced full query must stop too'
-  end
-
-  def test_a_resume_only_prs_known_permanent_error_drops_the_entry_for_an_open_but_quiet_pr
-    # Same open-but-quiet shape as above, but for a known_permanent type
-    # (NOT_FOUND) instead of reaching the attempt limit: known_permanent?
-    # used to warn and return without ever deleting the entry, for a PR
-    # drain_stuck_resumes can't reach either -- so it never actually dropped.
-    write_state(base_state('prs' => { '5' => { 'head' => SHA_A, 'ci' => 'none' } },
-                           'resume' => { '5:comments' => [{ 'cursor' => 'CUR', 'target' => ago(500) }] },
-                           'backlog' => true))
-    @gql = graphql(open: [pr(number: 5, updated: ago(5000))])
-    @routes['POST /graphql'] = lambda do |req|
-      q = req.json['query']
-      if q.include?('p0: pullRequest(') && req.json['variables']['n0'] == 5
-        [200, {}, { 'errors' => [{ 'message' => 'Could not resolve to a PullRequest', 'type' => 'NOT_FOUND' }] }]
-      else
-        [200, {}, @gql]
-      end
+    GhWatch::RESUME_MAX_ATTEMPTS.times do |i|
+      write_state(state)
+      events = run_watch
+      assert_equal 0, @status, @err
+      assert_empty events
+      assert_match(/resume PR detail fetch failed/, @err)
+      refute_match(/giving up/, @err, "attempt #{i + 1} must not give up before RESUME_GIVE_UP_AGE has passed")
+      segment = next_state.dig('resume', '5:comments', 0)
+      assert_equal i + 1, segment['detail_attempts']
+      assert_equal NOW.iso8601, segment['detail_first_failed_at'], 'first_failed_at is recorded once and does not move'
+      state = next_state
     end
-    events = run_watch
-    assert_equal 0, @status, @err
-    assert_empty events
-    assert_match(/resume PR detail fetch failed/, @err)
-    refute next_state.key?('resume'),
-           'a known-permanent error must drop an open-but-quiet PR too, not just a closed/gone one'
-    refute next_state['backlog']
+    assert next_state['backlog'], 'the gap is still open even after 5 failures within minutes'
   end
 
-  def test_a_resume_only_prs_typeless_timeout_error_gives_up_and_drops_after_max_attempts
-    # Same shape as the typeless-timeout test above, but starting from
-    # detail_attempts: 4 (one below the limit): the next failure must
-    # actually give up and drop the entry, not just keep warning and
-    # retrying forever.
+  def test_a_resume_only_prs_typeless_timeout_error_gives_up_after_max_attempts_and_24h
+    # Same shape as above, but the first failure (detail_attempts: 4) was
+    # recorded 25 hours ago: both thresholds (attempts and
+    # RESUME_GIVE_UP_AGE) are now crossed, so this failure must actually
+    # give up and drop the entry, not just keep warning and retrying forever.
     write_state(base_state('prs' => { '5' => { 'head' => SHA_A, 'ci' => 'none' },
                                       '6' => { 'head' => SHA_A, 'ci' => 'none' } },
                            'resume' => { '5:comments' => [{ 'cursor' => 'CUR', 'target' => ago(500),
-                                                             'detail_attempts' => 4 }] },
+                                                             'detail_attempts' => 4,
+                                                             'detail_first_failed_at' => ago(90_000) }] },
                            'backlog' => true))
     @gql = graphql(open: [pr(number: 6, created: ago(10))])
     @routes['POST /graphql'] = lambda do |req|
@@ -1677,7 +1679,64 @@ class GhWatchTest < Minitest::Test
     assert_equal 0, @status, @err
     assert_includes events.map { |e| e['id'] }, 'gh:opened:6', 'the rest of the poll still runs'
     assert_match(/failed 5 times in a row; giving up/, @err)
-    refute next_state.key?('resume'), 'the segment is dropped once the attempt limit is reached'
+    refute next_state.key?('resume'), 'the segment is dropped once both the attempt and time thresholds are reached'
+    refute next_state['backlog']
+  end
+
+  def test_a_resume_only_prs_known_permanent_error_counts_instead_of_dropping_when_listed_open_this_poll
+    # PR 5 is still listed in `open` this same poll (just quiet, so it's not
+    # in open_numbers), so a NOT_FOUND for its detail fetch looks like
+    # replica lag, not a deleted PR -- it must count toward
+    # RESUME_MAX_ATTEMPTS instead of being trusted and dropped on the first
+    # failure the way a PR missing from `open` entirely still is (see
+    # test_a_resume_only_prs_graphql_error_drops_its_entry_without_failing_the_poll).
+    write_state(base_state('prs' => { '5' => { 'head' => SHA_A, 'ci' => 'none' } },
+                           'resume' => { '5:comments' => [{ 'cursor' => 'CUR', 'target' => ago(500) }] },
+                           'backlog' => true))
+    @gql = graphql(open: [pr(number: 5, updated: ago(5000))])
+    @routes['POST /graphql'] = lambda do |req|
+      q = req.json['query']
+      if q.include?('p0: pullRequest(') && req.json['variables']['n0'] == 5
+        [200, {}, { 'errors' => [{ 'message' => 'Could not resolve to a PullRequest', 'type' => 'NOT_FOUND' }] }]
+      else
+        [200, {}, @gql]
+      end
+    end
+    events = run_watch
+    assert_equal 0, @status, @err
+    assert_empty events
+    assert_match(/resume PR detail fetch failed/, @err)
+    refute_match(/giving up/, @err, 'a single NOT_FOUND while the PR is still listed open is not proof it is gone')
+    assert next_state['backlog'], 'the gap is still open'
+    assert_equal [{ 'cursor' => 'CUR', 'target' => ago(500), 'detail_attempts' => 1 }],
+                 next_state.dig('resume', '5:comments'),
+                 'counted toward RESUME_MAX_ATTEMPTS instead of dropped on the first failure, and (being a known- ' \
+                 'permanent type) with no detail_first_failed_at -- it keeps the plain count, no time wait needed'
+  end
+
+  def test_a_resume_only_prs_known_permanent_error_still_gives_up_after_max_attempts_while_listed_open
+    # Unlike an unknown/typeless error, a known-permanent type (NOT_FOUND,
+    # INVALID_CURSOR_ARGUMENTS) keeps the plain attempt count once it's
+    # being counted at all: no RESUME_GIVE_UP_AGE wait is needed on top of
+    # RESUME_MAX_ATTEMPTS, even though the PR is still listed open this poll.
+    write_state(base_state('prs' => { '5' => { 'head' => SHA_A, 'ci' => 'none' } },
+                           'resume' => { '5:comments' => [{ 'cursor' => 'CUR', 'target' => ago(500),
+                                                             'detail_attempts' => 4 }] },
+                           'backlog' => true))
+    @gql = graphql(open: [pr(number: 5, updated: ago(5000))])
+    @routes['POST /graphql'] = lambda do |req|
+      q = req.json['query']
+      if q.include?('p0: pullRequest(') && req.json['variables']['n0'] == 5
+        [200, {}, { 'errors' => [{ 'message' => 'Could not resolve to a PullRequest', 'type' => 'NOT_FOUND' }] }]
+      else
+        [200, {}, @gql]
+      end
+    end
+    events = run_watch
+    assert_equal 0, @status, @err
+    assert_empty events
+    assert_match(/failed 5 times in a row; giving up/, @err)
+    refute next_state.key?('resume'), 'a known-permanent error still gives up at the attempt limit with no time wait'
     refute next_state['backlog']
   end
 
@@ -1712,6 +1771,40 @@ class GhWatchTest < Minitest::Test
     assert_equal [{ 'cursor' => 'CUR', 'target' => ago(500), 'attempts' => 1 }],
                  next_state.dig('resume', '5:comments'),
                  'detail_attempts is gone once the detail fetch itself succeeds, not carried into the next failed page'
+  end
+
+  def test_fetch_details_for_a_newly_updated_pr_also_clears_a_stale_detail_attempts_count
+    # Same stale-detail_attempts shape as above, but PR 5 is updated this
+    # poll (in open_numbers), so it's fetched through the plain
+    # fetch_details(open_numbers) call in full_query, not
+    # fetch_resume_details -- that path must call reset_detail_attempts too,
+    # or a stale count left over from an earlier resume-only failure rides
+    # along on drain_backlog's `resume.merge('attempts' => ...)` and a later
+    # run of failures gives up after fewer than a fresh RESUME_MAX_ATTEMPTS.
+    write_state(base_state('prs' => { '5' => { 'head' => SHA_A, 'ci' => 'none' } },
+                           'resume' => { '5:comments' => [{ 'cursor' => 'CUR', 'target' => ago(500),
+                                                             'detail_attempts' => 4,
+                                                             'detail_first_failed_at' => ago(500) }] },
+                           'backlog' => true))
+    @gql = graphql(open: [pr(number: 5, updated: ago(10))])
+    @routes['POST /graphql'] = lambda do |req|
+      q = req.json['query']
+      if q.include?('comments(last: 50')
+        [200, {}, { 'data' => { 'repository' => { 'pullRequest' => nil },
+                                'rateLimit' => { 'cost' => 1, 'remaining' => 1 } } }]
+      elsif q.include?('p0: pullRequest(')
+        [200, {}, details_for(req)]
+      else
+        [200, {}, @gql]
+      end
+    end
+    events = run_watch
+    assert_equal 0, @status, @err
+    refute_match(/giving up/, @err, 'a successful detail fetch is not a failure')
+    assert_equal [{ 'cursor' => 'CUR', 'target' => ago(500), 'attempts' => 1 }],
+                 next_state.dig('resume', '5:comments'),
+                 'detail_attempts/detail_first_failed_at are gone once fetch_details(open_numbers) succeeds, not ' \
+                 'carried into the next failed page'
   end
 
   def test_a_dropped_backlog_restore_strips_a_stale_detail_attempts_count
@@ -1828,6 +1921,75 @@ class GhWatchTest < Minitest::Test
     assert_empty events
     assert_match(/failed #{GhWatch::RESUME_MAX_ATTEMPTS} times in a row; giving up/, @err)
     refute next_state.key?('resume'), 'the segment is dropped after too many failed attempts in a row'
+    refute next_state['backlog']
+  end
+
+  def test_a_forbidden_graphql_error_during_a_drain_keeps_the_segment_within_minutes_even_at_the_attempt_limit
+    # FORBIDDEN (for example, a SAML-protected org needing re-auth) is an
+    # unlisted type, not proven permanent the way NOT_FOUND/
+    # INVALID_CURSOR_ARGUMENTS are: even once `attempts` reaches
+    # RESUME_MAX_ATTEMPTS, drain_backlog must not give up until
+    # RESUME_GIVE_UP_AGE of real time has also passed, across however many
+    # polls that takes -- an outage or SAML lapse that clears up within
+    # minutes (GHWATCH_TEST_NOW never advances across these calls) must not
+    # drop the gap for good.
+    state = base_state('prs' => { '5' => { 'head' => SHA_A, 'ci' => 'none' } },
+                       'resume' => { '5:comments' => [{ 'cursor' => 'CUR', 'target' => ago(500) }] },
+                       'backlog' => true)
+    @gql = graphql(open: [pr(number: 5)])
+    @routes['POST /graphql'] = lambda do |req|
+      q = req.json['query']
+      if q.include?('comments(last: 50')
+        [200, {}, { 'errors' => [{ 'message' => 'Resource protected by organization SAML enforcement.',
+                                   'type' => 'FORBIDDEN' }] }]
+      elsif q.include?('p0: pullRequest(')
+        [200, {}, details_for(req)]
+      else
+        [200, {}, @gql]
+      end
+    end
+    GhWatch::RESUME_MAX_ATTEMPTS.times do |i|
+      write_state(state)
+      events = run_watch
+      assert_equal 0, @status, @err
+      assert_empty events
+      refute_match(/giving up/, @err, "poll #{i + 1} must not give up before RESUME_GIVE_UP_AGE has passed")
+      assert next_state['backlog'], 'the gap is still open'
+      segments = next_state.dig('resume', '5:comments')
+      assert_equal 1, segments.size
+      assert_equal i + 1, segments[0]['attempts']
+      assert_equal NOW.iso8601, segments[0]['first_failed_at'], 'first_failed_at is recorded once and does not move'
+      state = next_state
+    end
+  end
+
+  def test_a_typeless_graphql_error_during_a_drain_gives_up_after_max_attempts_and_24h
+    # Same FORBIDDEN-across-polls shape as above, but for a typeless `errors`
+    # entry (GitHub's own timeout shape), and this time the first failure
+    # really was 25 hours ago: both RESUME_MAX_ATTEMPTS and
+    # RESUME_GIVE_UP_AGE are crossed, so this poll must actually give up.
+    write_state(base_state('prs' => { '5' => { 'head' => SHA_A, 'ci' => 'none' } },
+                           'resume' => { '5:comments' => [{ 'cursor' => 'CUR', 'target' => ago(500),
+                                                             'attempts' => GhWatch::RESUME_MAX_ATTEMPTS - 1,
+                                                             'first_failed_at' => ago(90_000) }] },
+                           'backlog' => true))
+    @gql = graphql(open: [pr(number: 5)])
+    @routes['POST /graphql'] = lambda do |req|
+      q = req.json['query']
+      if q.include?('comments(last: 50')
+        [200, {}, { 'errors' => [{ 'message' => 'Something went wrong while executing your query. This may be ' \
+                                                'the result of a timeout, or it could be a GitHub bug.' }] }]
+      elsif q.include?('p0: pullRequest(')
+        [200, {}, details_for(req)]
+      else
+        [200, {}, @gql]
+      end
+    end
+    events = run_watch
+    assert_equal 0, @status, @err
+    assert_empty events
+    assert_match(/failed #{GhWatch::RESUME_MAX_ATTEMPTS} times in a row; giving up/, @err)
+    refute next_state.key?('resume'), 'the segment is dropped once both the attempt and time thresholds are reached'
     refute next_state['backlog']
   end
 
@@ -2074,6 +2236,43 @@ class GhWatchTest < Minitest::Test
     assert_equal ['gh:comment:701'], events.map { |e| e['id'] },
                  'drained via drain_stuck_resumes even though the PR is absent from the heads list'
     refute next_state.key?('resume')
+  end
+
+  def test_drain_stuck_resumes_does_not_warn_twice_once_record_detail_failure_already_gave_up
+    # PR 5 is entirely absent from `open` this poll (closed, merged or
+    # transferred) and its resume entry is one typeless failure away from
+    # the attempt limit, with first_failed_at already 25 hours old.
+    # record_detail_failure's own give-up branch deletes the entry and warns
+    # once -- drain_stuck_resumes's "resume entry dropped" warning for the
+    # very same now-empty gap must not fire a second time.
+    write_state(base_state('prs' => { '5' => { 'head' => SHA_A, 'ci' => 'none' } },
+                           'resume' => { '5:comments' => [{ 'cursor' => 'CUR', 'target' => ago(500),
+                                                             'detail_attempts' => 4,
+                                                             'detail_first_failed_at' => ago(90_000) }] },
+                           'backlog' => true))
+    @gql = graphql(open: [])
+    @routes['POST /graphql'] = lambda do |req|
+      q = req.json['query']
+      if q.include?('p0: pullRequest(') && req.json['variables']['n0'] == 5
+        [200, {}, { 'errors' => [{ 'message' => 'Something went wrong while executing your query. This may be ' \
+                                                'the result of a timeout, or it could be a GitHub bug.' }] }]
+      else
+        [200, {}, @gql]
+      end
+    end
+    events = run_watch
+    assert_equal 0, @status, @err
+    assert_empty events
+    assert_match(/failed 5 times in a row; giving up/, @err)
+    refute_match(/resume entry dropped \(no detail this poll\)/, @err,
+                 'record_detail_failure already gave up and warned; drain_stuck_resumes must not warn again')
+    # record_detail_failure itself warns twice (the per-failure message, then
+    # the give-up message) -- a third, from drain_stuck_resumes's own
+    # fallback warning, is the bug this guards against.
+    assert_equal 2, @err.scan('gh-watch: acme/widgets#5').size,
+                 "record_detail_failure's own two warnings, not a third from drain_stuck_resumes"
+    refute next_state.key?('resume')
+    refute next_state['backlog']
   end
 
   def test_drain_stuck_resume_respects_the_base_filter
