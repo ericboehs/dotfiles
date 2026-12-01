@@ -88,6 +88,23 @@ test("prose: the gitdir resolution check requires <gitdir>/gitdir to exactly equ
   assert.match(policy.policy, /git worktree list --porcelain/);
 });
 
+test("prose: the resolved worktree root itself must still be under ~/tmp/wt-* or ~/worktrees/*", () => {
+  // A symlinked root (e.g. ~/tmp/wt-x -> a real worktree somewhere else) can
+  // pass every gitdir/worktree-list check while living outside the allowed
+  // roots once resolved -- the rule must say the root's own realpath still
+  // has to land under ~/tmp/wt-* or ~/worktrees/*.
+  assert.match(policy.policy, /The root itself, once resolved with `realpath`, must still be under ~\/tmp\/wt-\* or ~\/worktrees\/\*/);
+  assert.match(policy.policy, /a symlink at `<root>` pointing anywhere else is not a worktree root/);
+});
+
+test("prose: lstat (`ls -ld`), not the read tool, is the proof that <root> and <root>/.git aren't symlinks", () => {
+  // The read tool follows symlinks, so it can't show <root> or <root>/.git
+  // isn't one -- `ls -ld` (lstat) output is required instead.
+  assert.match(policy.policy, /the session's own `ls -ld <root> <root>\/\.git` \(lstat\) output showing neither `<root>` nor `<root>\/\.git` is a symlink/);
+  assert.match(policy.policy, /the `ls -ld <root> <root>\/\.git` lstat output is the proof that `<root>` itself is not that symlink, not the session's read tool, which follows symlinks and so cannot show that/);
+  assert.doesNotMatch(policy.policy, /the session's own read tool showing `<root>\/\.git` is a `gitdir:/);
+});
+
 test("prose: the worktree-list check requires a line exactly `worktree <resolved root>`, not a substring match", () => {
   // `<root>` merely "appearing in" `git worktree list --porcelain` (the old
   // wording) lets `~/tmp/wt-a` match a listed `~/tmp/wt-ab` -- a line that is
