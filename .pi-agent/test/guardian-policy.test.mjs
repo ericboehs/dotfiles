@@ -157,6 +157,45 @@ test("prose: authorization to read/edit/write a confirmed worktree's files is it
   assert.match(policy.policy, /is explicitly authorized with user_authorization=high, but only for the resolved path/);
 });
 
+test("prose: the 'without proof' and coop-worker sentences require the ls -ld lstat proof and resolved-root check, not a bare read-tool confirmation", () => {
+  // Round 2's fix-review (P2-a) found both sentences still named "the
+  // session's own read tool" as sufficient confirmation, which skips the
+  // symlink/realpath checks entirely for a worker whose `git worktree add`
+  // never appears in its own transcript (the coop-worker case) -- exactly
+  // where a symlinked ~/tmp/wt-x lands.
+  assert.doesNotMatch(policy.policy, /confirmed by the session's own read tool/);
+  assert.doesNotMatch(policy.policy, /once the session's own read tool confirms/);
+  assert.match(policy.policy, /confirmed by the `ls -ld` lstat proof and resolved-root check above/);
+  assert.match(policy.policy, /once the `ls -ld` lstat proof and resolved-root check above confirms/);
+});
+
+test("prose: the coop-worker parenthetical also lists the ls -ld lstat proof and the resolved-root requirement, not just the two gitdir checks", () => {
+  assert.match(
+    policy.policy,
+    /plus the exact-equality gitdir\/worktree-list check, plus the `ls -ld` lstat proof and the resolved root still under ~\/tmp\/wt-\* or ~\/worktrees\/\*/
+  );
+});
+
+test("prose: the realpath resolution must be the session's own visible output under $HOME/tmp/wt-* or $HOME/worktrees/*", () => {
+  // P2-b: "once resolved with realpath" never said that resolution had to
+  // actually appear in the session -- a judge could take the rule's own
+  // prose as the resolution. realpath/pwd -P print an absolute path
+  // (starting with the real $HOME, not a literal "~"), so the visible
+  // output is checked against $HOME, not ~.
+  assert.match(policy.policy, /the session's own `realpath <root>` or `pwd -P` output run on the absolute root path/);
+  assert.match(policy.policy, /printing a result under `\$HOME\/tmp\/wt-\*` or `\$HOME\/worktrees\/\*`/);
+  assert.match(policy.policy, /a resolution the session never ran, or whose output was never shown, is not proof/);
+});
+
+test('prose: the ls -ld lstat proof must target the absolute root with no trailing slash and no bare dot', () => {
+  // P2-b: `cd ~/tmp/wt-x && ls -ld . .git` lstats the target directory, not
+  // the symlink, and `ls -ld ~/tmp/wt-x/` with a trailing slash follows the
+  // symlink too -- neither spelling actually proves <root> isn't a symlink.
+  assert.match(policy.policy, /must run on the absolute root path itself, with no trailing `\/` and no `\.`/);
+  assert.match(policy.policy, /`ls -ld <root>\/` \(a trailing `\/`\) follows a symlinked `<root>` into its target/);
+  assert.match(policy.policy, /`cd <root> && ls -ld \.` \(a bare `\.`\) lstats the resolved current directory, not `<root>` itself/);
+});
+
 test("prose: a quoted plain write's redirect target must be a literal path, nothing chained after it", () => {
   assert.match(policy.policy, /the redirect target itself is a literal path with no `\$`, backtick or `<\(` in it/);
   assert.match(policy.policy, /nothing is chained after the write/);
