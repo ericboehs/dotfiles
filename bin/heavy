@@ -106,11 +106,19 @@ override_msg=""
 override_slots() {
   override_msg=""
   slots_overridden=
-  local n until idle_min now applied idle_min_overlarge idle_min_zeros idle_min_digits
+  local n until idle_min now applied idle_min_overlarge idle_min_zeros idle_min_digits idle_min_raw n_zeros n_digits
   [ -r "$dir/slots" ] || return
   read -r n until idle_min < "$dir/slots" 2>/dev/null || [ -n "${n:-}" ] || return
   case "$n$until${idle_min:-0}" in *[!0-9]*|"") return ;; esac
   [ -n "$until" ] && [ "$n" -ge 1 ] || return
+  # Same zero-stripping as idle_min below: clamp_slots' length check (the
+  # same crude ????* glob, deliberately before any arithmetic) runs on
+  # whatever `n` becomes `slots` below -- a zero-padded "0003" is 4
+  # characters and would otherwise wrongly match that glob and get clamped
+  # to ncpu with a "clamped" warning, even though 3 is perfectly in range.
+  n_zeros=${n%%[!0]*}
+  n_digits=${n#"$n_zeros"}
+  n=${n_digits:-0}
   # idle_min is optional (a 2-field file just overrides slots), so only a
   # value that is actually present gets length-guarded then range-checked --
   # an absent one must stay empty, not become a bogus override of its own.
@@ -121,6 +129,11 @@ override_slots() {
   # own default/env value, same as a 2-field file with no idle_min at all.
   idle_min_overlarge=
   if [ -n "${idle_min:-}" ]; then
+    # Remembered before any stripping/clearing below, so idle_min_overlarge
+    # (used only for the warning message) always holds exactly what was in
+    # the file, from either branch that sets it, not whatever idle_min has
+    # been reassigned to by the time the second branch runs.
+    idle_min_raw=$idle_min
     # The length check below is the same crude glob clamp_slots uses, so it
     # must run on the value with leading zeros stripped first: "0050" is
     # 4 characters (matching ????*) but is the in-range value 50, not an
@@ -130,7 +143,7 @@ override_slots() {
     idle_min_digits=${idle_min#"$idle_min_zeros"}
     [ -n "$idle_min_digits" ] || idle_min_digits=0
     case "$idle_min_digits" in
-      ????*) idle_min_overlarge=$idle_min; idle_min= ;;
+      ????*) idle_min_overlarge=$idle_min_raw; idle_min= ;;
       *) idle_min=$idle_min_digits ;;
     esac
     if [ -n "$idle_min" ] && [ "$idle_min" -gt 100 ]; then
@@ -139,7 +152,7 @@ override_slots() {
       # file or one HEAVY_MIN_IDLE already overrides must never warn about a
       # range check that was never actually applied -- the same bug fixed
       # for the floor warning below. Remember the bad value for that message.
-      idle_min_overlarge=$idle_min
+      idle_min_overlarge=$idle_min_raw
       idle_min=
     fi
   fi
@@ -161,7 +174,7 @@ override_slots() {
     # warns about an out-of-range value that was never actually applied --
     # the file's min_idle is simply ignored and min_idle falls back to its
     # own default/env value either way.
-    echo "heavy: ignoring out-of-range min_idle in $dir/slots (must be 0-100)" >&2
+    echo "heavy: ignoring out-of-range min_idle in $dir/slots (must be 0-100, was $idle_min_overlarge)" >&2
     idle_min_ignored_warned=1
   fi
   if [ -z "${HEAVY_MIN_IDLE:-}" ] && [ -n "${idle_min:-}" ]; then
