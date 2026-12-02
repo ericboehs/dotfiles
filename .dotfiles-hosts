@@ -12,6 +12,7 @@
 #
 # source (repo-relative)               target (trailing / = keep basename)   hosts
 launchd/com.boehs.mbsync.plist          ~/Library/LaunchAgents/                e14
+launchd/com.ericboehs.kiwix-tunnel.plist ~/Library/LaunchAgents/               e14
 launchd/com.ericboehs.mosh-reaper.plist ~/Library/LaunchAgents/                e14
 launchd/com.ericboehs.qmd-warmup.plist  ~/Library/LaunchAgents/                e14
 launchd/com.qmd.mcp.plist               ~/Library/LaunchAgents/                e14

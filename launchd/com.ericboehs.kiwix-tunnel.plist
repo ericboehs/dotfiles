@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  SSH tunnel localhost:18093 -> NAS 127.0.0.1:8093 (openzim-mcp.service, the
+  shared Kiwix MCP server over streamable HTTP). pi's kiwix entry in
+  ~/.pi/agent/mcp.json and homestead's ask-kiwix both use it; the bearer
+  token is the keychain item "openzim-mcp-nas". A tunnel is needed because
+  macOS Local Network privacy blocks pi's Node and uv's Python from reaching
+  10.0.1.3 directly. KeepAlive restarts ssh when the link drops; the
+  ServerAlive options make a dead link drop within ~90s.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.ericboehs.kiwix-tunnel</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/ssh</string>
+        <string>-N</string>
+        <string>-o</string>
+        <string>BatchMode=yes</string>
+        <string>-o</string>
+        <string>ExitOnForwardFailure=yes</string>
+        <string>-o</string>
+        <string>ServerAliveInterval=30</string>
+        <string>-o</string>
+        <string>ServerAliveCountMax=3</string>
+        <string>-L</string>
+        <string>127.0.0.1:18093:127.0.0.1:8093</string>
+        <string>nas</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>15</integer>
+    <key>StandardOutPath</key>
+    <string>/Users/ericboehs/.cache/kiwix-tunnel.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/ericboehs/.cache/kiwix-tunnel.log</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>/Users/ericboehs</string>
+    </dict>
+</dict>
+</plist>
