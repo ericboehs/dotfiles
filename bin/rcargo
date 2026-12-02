@@ -20,8 +20,10 @@ name_ok "$name" || { echo "rcargo: worktree dir name '$name' isn't safe for a re
 # name (slots_for's "no such host" case only now refuses to hand out a slot; this fails fast and
 # says why, instead of a bare ssh/sync error for whatever RCARGO_HOST happened to be).
 case ${RCARGO_HOST:-} in '' | gfew | coop | local) ;; *) echo "rcargo: RCARGO_HOST must be gfew, coop or local, not '$RCARGO_HOST'" >&2; exit 2 ;; esac
-if [ -n "${RCARGO_HOST:-}" ]; then order=("$RCARGO_HOST" local)
-elif [ -n "${CONTRACT_FRONT:-}${CONTRACT_STRICT:-}" ]; then order=(local)
+# CONTRACT_* checked first: the goldens record macOS launchd state and host settings, so a pinned
+# RCARGO_HOST must never send a contract run to gfew/coop regardless.
+if [ -n "${CONTRACT_FRONT:-}${CONTRACT_STRICT:-}" ]; then order=(local)
+elif [ -n "${RCARGO_HOST:-}" ]; then order=("$RCARGO_HOST" local)
 else order=(gfew coop local); fi
 if remote_only && [ -z "${CONTRACT_FRONT:-}${CONTRACT_STRICT:-}" ]; then
   # RCARGO_HOST=local is ignored here too: lanes may pin gfew or coop, never e14.
