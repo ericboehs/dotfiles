@@ -54,7 +54,10 @@ echo "rtest: $host" >&2
 [ "$host" = none ] && { echo "rtest: no gfew/coop slot within ${RBUILD_WAIT:-3600}s (remote only, not running on e14)" >&2; exit 75; }
 [ "$host" = local ] && { run_local "$@"; exit $?; }
 if ! sync_to "$host" "$root" "$name"; then
-  [ -n "${HELD:-}" ] && rm -rf "$HELD"
+  # Clear HELD too, not just remove it: the EXIT trap later does `rm -rf "$HELD"` again, and by
+  # then another process may have taken that now-empty slot — an unset HELD here keeps the trap
+  # from deleting someone else's lock.
+  [ -n "${HELD:-}" ] && { rm -rf "$HELD"; HELD=; }
   remote_only && { echo "rtest: sync to $host failed (remote only)" >&2; exit 75; }
   echo "rtest: sync to $host failed, running locally" >&2; run_local "$@"; exit $?
 fi
