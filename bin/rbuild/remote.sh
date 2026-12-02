@@ -5,6 +5,10 @@
 #   coop: 1 slot (i5, 12 threads; has Botsun's Ruby bundle) — cargo, Ruby tests, contract replay
 #   local: e14, through `heavy` (its own slots)
 # A slot is a lock dir $LOCKS/<host>.<n> holding the owner's pid; a dead pid's lock is stale.
+# Both are otherwise ordinary (unprefixed) shell vars that take_slot/pick_host set as they run;
+# clearing any inherited value here means a stray HELD=/something in the calling environment can
+# never make a later "rm -rf \"\$HELD\"" delete something this script never locked.
+unset GFEW_DOWN HELD
 case "$(uname)" in
   Darwin) LOCKS=$HOME/Library/Caches/rbuild/locks ;;
   *) LOCKS=${XDG_CACHE_HOME:-$HOME/.cache}/rbuild/locks ;;
