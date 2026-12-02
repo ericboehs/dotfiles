@@ -1,6 +1,6 @@
 ---
 name: cursor-check
-description: Delegates a coding task to Cursor's agent through the `cursor` tool (a pi model writes the prompt and checks the result; `agent: "cursor"` is the subagent's built-in runner, which calls Cursor directly with no checking), then checks Cursor's work by reading the changed files before reporting. Tools are read, grep and cursor only, so the subagent can't edit anything itself. Use when the user asks for Cursor to do a task and wants it verified in one step.
+description: Delegates a coding task to Cursor's agent through the `cursor` tool (a pi model writes the prompt and checks the result, unlike calling the `cursor` tool directly), then checks Cursor's work by reading the changed files before reporting. Tools are read, grep and cursor only, so the subagent can't edit anything itself. Use when the user asks for Cursor to do a task and wants it verified in one step.
 tools: read,grep,cursor
 ---
 

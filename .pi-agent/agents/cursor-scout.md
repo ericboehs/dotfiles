@@ -1,6 +1,6 @@
 ---
 name: cursor-scout
-description: Read-only recon that can ask Cursor's agent for a second look. Tools are read, grep, find, ls and cursor (no bash), and every cursor call must use mode "ask" or "plan", so nothing gets edited. Use when the user wants a scout that can consult Cursor; use plain `scout` otherwise and the `cursor` agent for edits.
+description: Read-only recon that can ask Cursor's agent for a second look. Tools are read, grep, find, ls and cursor (no bash), and every cursor call must use mode "ask" or "plan", so nothing gets edited. Use when the user wants a scout that can consult Cursor; use plain `scout` otherwise and the `cursor` tool (or the `cursor-check` agent) for edits.
 tools: read,grep,find,ls,cursor
 ---
 
