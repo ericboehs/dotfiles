@@ -1,9 +1,17 @@
 #!/bin/bash
 # cmake with any `--parallel N` forced to 1 (espeak-ng's data build races under parallel make).
-# Copy this to ~/bin/cmake-serial on gfew: bin/rbuild/remote.sh points gfew's CMAKE env var at it.
+# Copy this to ~/bin/cmake-serial on gfew AND coop: bin/rbuild/remote.sh points both hosts' CMAKE
+# env var at it, and gfew (macOS, Homebrew) and coop (Linux, ~/.local/opt/cmake) keep the real
+# cmake at different paths, so this can't hardcode either one.
 args=(); skip=
 for a in "$@"; do
   if [ -n "$skip" ]; then skip=; continue; fi
   case $a in --parallel) args+=(--parallel 1); skip=1;; --parallel=*) args+=(--parallel 1);; *) args+=("$a");; esac
 done
-exec /opt/homebrew/bin/cmake "${args[@]}"
+# First cmake on PATH that isn't this script itself (CMAKE=~/bin/cmake-serial puts this script's
+# own dir on PATH too, so a naive `exec cmake` would just re-exec itself forever).
+for c in $(type -ap cmake); do
+  [ "$c" -ef "$0" ] || exec "$c" "${args[@]}"
+done
+echo "cmake-serial: no other cmake found on PATH" >&2
+exit 127
