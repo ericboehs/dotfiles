@@ -49,7 +49,8 @@ out=$(mktemp)
 "${SSH[@]}" "$host" "$(remote_env "$host" "$name") cd ~/tmp/rcargo/\"$name\" && \$SHELL $(shell_lc nice -n 5 "$@")" \
   2>&1 | tee "$out"
 rc=${PIPESTATUS[0]}
-rm -rf "${HELD:-/x}"; HELD=
+# Slot released by remote.sh's EXIT trap, not here: a failed class list below can still need
+# another remote run (the cargo-file rerun further down), which needs this same slot held.
 # bin/test's own summary line ("N runs, M assertions, ... (K processes...)") is the one way to tell
 # a real run from one where every shard died before any test ran (sandbox/bundle/toolchain break on
 # the remote host): 0 runs there must never read as "nothing failed".
