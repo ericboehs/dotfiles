@@ -59,6 +59,7 @@ take_slot() {
       # the interrupted run's empty/partial output and can fall through to a full local rerun).
       # $out is rcargo/rtest's own mktemp scratch file; clean it up here too so a kill mid-run
       # doesn't leave it behind.
+      # shellcheck disable=SC2154 # $out is rcargo/rtest's own global, set after take_slot returns
       trap 'rm -rf "$HELD"; rm -f "${out:-}"' EXIT
       trap 'exit 130' INT
       trap 'exit 143' TERM
