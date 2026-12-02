@@ -69,7 +69,7 @@ echo "rtest: $(echo "$classes" | wc -w | tr -d ' ') class(es) failed on $host; r
 if remote_only; then
   # Test files that shell out to cargo would build the whole workspace on e14: rerun those remotely.
   cargo_files=$(cd "$root" && grep -l '"cargo"' $files 2>/dev/null | tr '\n' ' ')
-  files=$(for f in $files; do case " $cargo_files " in *" $f "*) ;; *) echo "$f" ;; esac; done)
+  files=$(printf '%s\n' $files | grep -vxF -f <(printf '%s\n' $cargo_files) || true)
   rc_remote=0
   if [ -n "${cargo_files// /}" ]; then
     echo "rtest: rerunning on $host (they run cargo): $cargo_files" >&2
