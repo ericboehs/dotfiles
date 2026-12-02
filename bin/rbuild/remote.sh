@@ -31,8 +31,12 @@ lock_stale() {
 }
 
 take_slot() {
-  local host=$1 n
-  for n in $(seq 1 "$(slots_for "$host")"); do
+  # Not `for n in $(seq 1 "$(slots_for "$host")")`: macOS's seq counts *down* for a backwards
+  # range, so `seq 1 0` (an unknown host, slots_for returns 0) prints "1 0" instead of nothing —
+  # take_slot would then happily lock and use a host that isn't supposed to have any slots.
+  local host=$1 n=1 max
+  max=$(slots_for "$host")
+  while [ "$n" -le "$max" ]; do
     local d="$LOCKS/$host.$n"
     if [ -d "$d" ] && lock_stale "$d"; then
       # Reap by renaming first: rename(2) is atomic, so of two processes racing here, only one's
@@ -48,6 +52,7 @@ take_slot() {
         fi
       fi
     fi
+    # Bash's for-loop over seq's output is gone; advance n ourselves at the bottom of the loop.
     if mkdir "$d" 2>/dev/null; then
       # Write-then-rename, not a direct `echo $$ > "$d/pid"`: a concurrent take_slot's lock_stale
       # check above must never see a half-written pid file and conclude (wrongly, via kill -0 "")
@@ -66,6 +71,7 @@ take_slot() {
       trap 'exit 129' HUP
       return 0
     fi
+    n=$((n + 1))
   done
   return 1
 }

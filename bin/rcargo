@@ -16,6 +16,10 @@ root=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "rcargo: not in a gi
 # other's source mid-build.
 name="$(basename "$root")-$(printf %s "$root" | shasum | cut -c1-8)"
 name_ok "$name" || { echo "rcargo: worktree dir name '$name' isn't safe for a remote path" >&2; exit 2; }
+# Without this, an unrecognized RCARGO_HOST would still take a lock and sync to that literal host
+# name (slots_for's "no such host" case only now refuses to hand out a slot; this fails fast and
+# says why, instead of a bare ssh/sync error for whatever RCARGO_HOST happened to be).
+case ${RCARGO_HOST:-} in '' | gfew | coop | local) ;; *) echo "rcargo: RCARGO_HOST must be gfew, coop or local, not '$RCARGO_HOST'" >&2; exit 2 ;; esac
 if [ -n "${RCARGO_HOST:-}" ]; then order=("$RCARGO_HOST" local)
 elif [ -n "${CONTRACT_FRONT:-}${CONTRACT_STRICT:-}" ]; then order=(local)
 else order=(gfew coop local); fi
