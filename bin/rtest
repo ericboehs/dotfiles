@@ -32,7 +32,13 @@ run_local() {
 
 if [ "$1" != bin/test ]; then echo "rtest: local" >&2; run_local "$@"; exit $?; fi
 
-if remote_only; then wait_remote ${RTEST_HOST:-gfew coop}; else pick_host ${RTEST_HOST:-gfew coop} local; fi
+if remote_only; then
+  # RTEST_HOST=local is ignored here, same as rcargo: lanes may pin gfew or coop, never e14.
+  case ${RTEST_HOST:-} in gfew|coop) order=("$RTEST_HOST") ;; *) order=(gfew coop) ;; esac
+  wait_remote "${order[@]}"
+else
+  pick_host ${RTEST_HOST:-gfew coop} local
+fi
 host=$HOST
 echo "rtest: $host" >&2
 [ "$host" = none ] && { echo "rtest: no gfew/coop slot within ${RBUILD_WAIT:-3600}s (remote only, not running on e14)" >&2; exit 75; }
