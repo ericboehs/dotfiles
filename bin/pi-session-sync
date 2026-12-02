@@ -31,6 +31,10 @@ require "fileutils"
 require "socket"
 
 SESSION_ROOT = File.expand_path("~/.pi/agent/sessions")
+# The qmd `wiki` collection's index.yml ignores "AI Sessions/*-pi.md" (the files this script
+# writes here): they're already indexed, from the source JSONL instead of this rendered copy, by
+# qmd's `sessions` collection (see .config/qmd/index.yml). Keeping this note here, not in
+# index.yml: qmd rewrites that file wholesale, so a comment added directly to it doesn't survive.
 WIKI_DIR     = File.expand_path("~/Documents/Wiki/AI Sessions")
 
 # GFE sessions rsync into the same wiki directory as the laptop's, so a bare
