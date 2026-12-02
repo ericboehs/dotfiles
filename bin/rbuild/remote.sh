@@ -15,13 +15,44 @@ mkdir -p "$LOCKS"
 # coop gets a second slot while gfew is unreachable (GFEW_DOWN, set by pick_host when it finds gfew down).
 slots_for() { case $1 in gfew) echo 2 ;; coop) echo "${GFEW_DOWN:+2}" | grep . || echo 1 ;; *) echo 0 ;; esac; }
 
+# lock_stale DIR: true if DIR's holder is provably gone. A missing pid file means either a holder
+# that's mid-mkdir, about to write it (not stale), or one that crashed between mkdir and the
+# write (stale) — only the dir's age can tell those apart, so a pid-less dir is stale only once
+# it's 10+s old.
+lock_stale() {
+  local d=$1 pid mtime
+  pid=$(cat "$d/pid" 2>/dev/null)
+  if [ -n "$pid" ]; then
+    ! kill -0 "$pid" 2>/dev/null
+    return
+  fi
+  mtime=$(stat -f %m "$d" 2>/dev/null || stat -c %Y "$d" 2>/dev/null) || return 1
+  [ "$(( $(date +%s) - mtime ))" -ge 10 ]
+}
+
 take_slot() {
   local host=$1 n
   for n in $(seq 1 "$(slots_for "$host")"); do
     local d="$LOCKS/$host.$n"
-    if [ -d "$d" ] && ! kill -0 "$(cat "$d/pid" 2>/dev/null)" 2>/dev/null; then rm -rf "$d"; fi
+    if [ -d "$d" ] && lock_stale "$d"; then
+      # Reap by renaming first: rename(2) is atomic, so of two processes racing here, only one's
+      # "mv $d ..." can find $d still there to move — the loser's mv fails and it just moves on to
+      # mkdir below, never deleting a lock the winner (or a third process) just created. Re-check
+      # staleness on the renamed copy in case its holder wrote a pid between our check and the mv;
+      # if so, move it back rather than delete a live lock.
+      if mv "$d" "$d.stale.$$" 2>/dev/null; then
+        if lock_stale "$d.stale.$$"; then
+          rm -rf "$d.stale.$$"
+        else
+          mv "$d.stale.$$" "$d" 2>/dev/null || rm -rf "$d.stale.$$"
+        fi
+      fi
+    fi
     if mkdir "$d" 2>/dev/null; then
-      echo $$ > "$d/pid"
+      # Write-then-rename, not a direct `echo $$ > "$d/pid"`: a concurrent take_slot's lock_stale
+      # check above must never see a half-written pid file and conclude (wrongly, via kill -0 "")
+      # that our brand-new lock is dead.
+      printf '%s\n' "$$" > "$d/pid.$$" && mv "$d/pid.$$" "$d/pid"
       HELD=$d
       # EXIT alone isn't enough: without explicit INT/TERM/HUP handlers, bash runs the EXIT trap
       # after a Ctrl-C/kill and then keeps going (rcargo/rtest's own code after the ssh call reads
