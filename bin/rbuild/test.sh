@@ -5,8 +5,12 @@
 #      then $SHELL -lc) intact, with nothing extra executed.
 #   2. Ctrl-C/TERM during a held slot must exit 130/143, not fall through to more work.
 #   3. two concurrent take_slot callers must never both hold the same lock dir.
+#   4. bin/rtest: a normal remote test failure (nonzero rc, a real summary) must reach the
+#      failed-class rerun, not read as a broken run and bail with exit 75.
 # None of this touches a real host or the real $LOCKS cache (every test overrides LOCKS to a
-# throwaway tmp dir after sourcing remote.sh, which hardcodes it on source).
+# throwaway tmp dir after sourcing remote.sh, which hardcodes it on source). Tests 4+ that exercise
+# bin/rtest itself also override HOME to a throwaway dir (remote.sh picks $LOCKS from $HOME on
+# source) and stub ssh/rsync on PATH, so nothing reaches a real host either.
 set -uo pipefail
 
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
@@ -54,6 +58,80 @@ SH
     pass "quoting: argument with ' and \$(...) round-tripped byte-for-byte"
   else
     fail "quoting: argument mangled in transit (got: $(cat "$out"), err: $(cat "$err"))"
+  fi
+}
+
+# rtest_fixture WORKDIR: a throwaway git worktree plus stub ssh/rsync (both network-free, both
+# understand only what sync_to/the remote test run actually send) for driving bin/rtest itself.
+# Sets SSH_LOG (every non-trivial remote command bin/rtest sent, one per line) and LOCAL_LOG (every
+# local bin/test invocation, one per line) inside WORKDIR for callers to inspect afterward.
+rtest_fixture() {
+  local work=$1
+  mkdir -p "$work/home" "$work/stubs" "$work/repo/test" "$work/repo/bin"
+  cat > "$work/stubs/ssh" <<'SH'
+#!/bin/bash
+# Understands: the reachability probe (last arg "true"), sync_to's remote mkdir (a no-op here),
+# and the actual test run (logged, then answered with $REMOTE_OUT/$REMOTE_RC).
+args=("$@")
+n=${#args[@]}
+host=${args[$((n - 2))]}
+cmd=${args[$((n - 1))]}
+[ "$cmd" = true ] && exit 0
+case $cmd in *'mkdir -p "tmp/rcargo/'*) exit 0 ;; esac
+[ -n "${SSH_LOG:-}" ] && printf 'HOST=%s CMD=%s\n' "$host" "$cmd" >> "$SSH_LOG"
+printf '%s' "${REMOTE_OUT:-}"
+exit "${REMOTE_RC:-0}"
+SH
+  cat > "$work/stubs/rsync" <<'SH'
+#!/bin/bash
+exit 0
+SH
+  chmod +x "$work/stubs/ssh" "$work/stubs/rsync"
+  cat > "$work/repo/bin/test" <<'SH'
+#!/bin/bash
+[ -n "${LOCAL_LOG:-}" ] && printf 'LOCAL_RUN:%s\n' "$*" >> "$LOCAL_LOG"
+printf '%s\n' "${LOCAL_OUT:-0 runs, 0 assertions, 0 failures, 0 errors}"
+exit "${LOCAL_RC:-0}"
+SH
+  chmod +x "$work/repo/bin/test"
+  cat > "$work/repo/test/foo_test.rb" <<'RB'
+class FooTest < Minitest::Test
+end
+RB
+  (cd "$work/repo" && git init -q && git config user.email t@t.example && git config user.name t)
+}
+
+# --- 4. a normal remote test failure reaches the failed-class rerun, not exit 75 ---------------
+test_rtest_normal_failure_reruns() {
+  local work="$tmp/rtest_failure" rtest="$here/../rtest" out err rc
+  rtest_fixture "$work"
+  out="$work/out"; err="$work/err"
+  (
+    cd "$work/repo" || exit 99
+    export HOME="$work/home" PATH="$work/stubs:$PATH"
+    export RBUILD_REMOTE_ONLY=1 RTEST_HOST=gfew
+    export SSH_LOG="$work/ssh.log" LOCAL_LOG="$work/local.log" LOCAL_RC=0
+    # rc 1 with a real "N runs..." summary (N > 0): botsun's bin/test exits 1 on any failing
+    # test, same as a healthy run that just found failures — this must NOT read as a broken
+    # remote run (bin/test:290 only exits nonzero on 0 runs when every shard crashed).
+    export REMOTE_RC=1 REMOTE_OUT=$'Run options: ...\nFooTest#test_bar:\n  boom\n5 runs, 5 assertions, 1 failures, 0 errors\n'
+    bash "$rtest" bin/test test/foo_test.rb
+  ) >"$out" 2>"$err"
+  rc=$?
+  if [ "$rc" != 75 ]; then
+    pass "0-runs condition: a normal failing remote run (rc 1, real summary) does not exit 75"
+  else
+    fail "0-runs condition: exited 75 for a normal test failure (err: $(cat "$err"))"
+  fi
+  if grep -q 'class(es) failed on gfew; rerunning locally' "$err"; then
+    pass "0-runs condition: reached the failed-class rerun path"
+  else
+    fail "0-runs condition: never reached the failed-class rerun path (err: $(cat "$err"))"
+  fi
+  if grep -q 'LOCAL_RUN:.*test/foo_test\.rb' "$work/local.log" 2>/dev/null; then
+    pass "0-runs condition: reran the failed file locally"
+  else
+    fail "0-runs condition: did not rerun test/foo_test.rb locally"
   fi
 }
 
@@ -132,6 +210,8 @@ SH
 
 echo "quoting (bin/rcargo, bin/rtest: two shell levels)"
 test_quoting
+echo "0-runs condition (bin/rtest: a normal failure must reach the failed-class rerun)"
+test_rtest_normal_failure_reruns
 echo "signals (bin/rbuild/remote.sh: Ctrl-C/TERM during a held slot)"
 test_signals
 echo "take_slot race (bin/rbuild/remote.sh: concurrent lock acquisition)"

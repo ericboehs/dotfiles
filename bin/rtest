@@ -75,7 +75,11 @@ rc=${PIPESTATUS[0]}
 # coloured summary line still matches the anchored ^[0-9] — unstripped, that's a false "missing
 # summary", not a real one.
 summary=$(sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "$out" | grep -E '^[0-9]+ runs, [0-9]+ assertions,' | tail -1)
-if [ "$rc" -ne 0 ] || [ -z "$summary" ]; then
+# A normal test failure (rc 1, a real "N runs..." summary with N > 0) must still reach the
+# failed-class rerun below, not read as a broken run: only a missing summary, or a summary that
+# says 0 runs *and* a nonzero rc (every shard crashed before any test ran, per bin/test's own
+# exit-nonzero-when-crashed rule), counts as the remote run itself having failed.
+if [ -z "$summary" ] || { [ "$rc" -ne 0 ] && [ "${summary%% *}" = 0 ]; }; then
   echo "rtest: $host exited $rc (${summary:-no summary line in its output}); treating the remote run as failed, rerunning locally" >&2
   rm -f "$out"
   remote_only && { echo "rtest: not rerunning the whole suite on e14 (remote only)" >&2; exit 75; }
