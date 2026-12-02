@@ -63,6 +63,6 @@ remote_env() {
   local common="ulimit -n 10240 2>/dev/null; export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only$pass;"
   case $host in
     gfew) echo "$common export CMAKE=\$HOME/bin/cmake-serial BUNDLE_PATH=\$HOME/.cache/botsun-bundle;" ;;
-    coop) echo "$common export PATH=\$HOME/.local/opt/cmake/bin:\$PATH CMAKE_BUILD_PARALLEL_LEVEL=1 LIBCLANG_PATH=\$HOME/tmp/spikes/voice-s3/clang-venv/lib/python3.14/site-packages/clang/native BINDGEN_EXTRA_CLANG_ARGS=-I/usr/lib/gcc/x86_64-linux-gnu/14/include BUNDLE_PATH=\$HOME/Code/github.com/ericboehs/botsun/.bundle/bundle;" ;;
+    coop) echo "$common export PATH=\$HOME/.local/opt/cmake/bin:\$PATH CMAKE=\$HOME/bin/cmake-serial CMAKE_BUILD_PARALLEL_LEVEL=1 LIBCLANG_PATH=\$HOME/tmp/spikes/voice-s3/clang-venv/lib/python3.14/site-packages/clang/native BINDGEN_EXTRA_CLANG_ARGS=-I/usr/lib/gcc/x86_64-linux-gnu/14/include BUNDLE_PATH=\$HOME/Code/github.com/ericboehs/botsun/.bundle/bundle;" ;;
   esac
 }
