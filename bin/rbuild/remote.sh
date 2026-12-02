@@ -23,7 +23,15 @@ take_slot() {
     if mkdir "$d" 2>/dev/null; then
       echo $$ > "$d/pid"
       HELD=$d
-      trap 'rm -rf "$HELD"' EXIT INT TERM HUP
+      # EXIT alone isn't enough: without explicit INT/TERM/HUP handlers, bash runs the EXIT trap
+      # after a Ctrl-C/kill and then keeps going (rcargo/rtest's own code after the ssh call reads
+      # the interrupted run's empty/partial output and can fall through to a full local rerun).
+      # $out is rcargo/rtest's own mktemp scratch file; clean it up here too so a kill mid-run
+      # doesn't leave it behind.
+      trap 'rm -rf "$HELD"; rm -f "${out:-}"' EXIT
+      trap 'exit 130' INT
+      trap 'exit 143' TERM
+      trap 'exit 129' HUP
       return 0
     fi
   done
