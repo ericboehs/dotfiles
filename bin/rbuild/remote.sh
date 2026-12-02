@@ -47,10 +47,27 @@ pick_host() {
   done
 }
 
+# wait_remote CANDIDATES...: like pick_host but never "local": waits for a remote slot (lanes set
+# RBUILD_REMOTE_ONLY=1 so their cargo never lands on e14). Gives up after RBUILD_WAIT seconds
+# (default 3600) with HOST=none.
+wait_remote() {
+  local deadline=$(( $(date +%s) + ${RBUILD_WAIT:-3600} )) said=
+  while :; do
+    pick_host "$@"
+    [ "$HOST" != local ] && return
+    [ "$(date +%s)" -ge "$deadline" ] && { HOST=none; return; }
+    [ -n "$said" ] || { echo "rbuild: no free slot on $* (remote only); waiting" >&2; said=1; }
+    sleep 20
+  done
+}
+
+# remote_only: true when this run must not fall back to e14.
+remote_only() { [ -n "${RBUILD_REMOTE_ONLY:-}" ]; }
+
 sync_to() {
   local host=$1 root=$2 name=$3
   "${SSH[@]}" "$host" "mkdir -p tmp/rcargo/$name" || return 1
-  rsync -a --delete --exclude target --exclude .git --exclude tmp --exclude node_modules --exclude ios/build \
+  rsync -e "${SSH[*]}" -a --delete --exclude target --exclude .git --exclude tmp --exclude node_modules --exclude ios/build \
     --exclude .bundle "$root/" "$host:tmp/rcargo/$name/"
 }
 

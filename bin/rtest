@@ -5,6 +5,10 @@
 #                               FILE that fails remotely is rerun locally, and only the local result
 #                               counts for those files.
 #   rtest bin/contract ...      always local (goldens record macOS launchd state and host settings).
+# RBUILD_REMOTE_ONLY=1 (the lane wrappers set it): bin/test never runs whole on e14. It waits for a
+# gfew/coop slot, and a sync failure or a 0-runs remote run fails (exit 75) instead of going local.
+# Failed files are still rerun locally (macOS-only tests), except test files that run cargo
+# themselves (RustWorkspaceTest...): those rerun on the remote host.
 # Local bundles are the lane rules': the botsun checkout's for bin/test, the neutral one for contract.
 # See bin/rbuild/remote.sh for what gfew and coop need set up to be usable as build hosts.
 set -uo pipefail
@@ -23,11 +27,16 @@ run_local() {
 
 if [ "$1" != bin/test ]; then echo "rtest: local" >&2; run_local "$@"; exit $?; fi
 
-pick_host ${RTEST_HOST:-gfew coop} local
+if remote_only; then wait_remote ${RTEST_HOST:-gfew coop}; else pick_host ${RTEST_HOST:-gfew coop} local; fi
 host=$HOST
 echo "rtest: $host" >&2
+[ "$host" = none ] && { echo "rtest: no gfew/coop slot within ${RBUILD_WAIT:-3600}s (remote only, not running on e14)" >&2; exit 75; }
 [ "$host" = local ] && { run_local "$@"; exit $?; }
-sync_to "$host" "$root" "$name" || { echo "rtest: sync to $host failed, running locally" >&2; rm -rf "${HELD:-/x}"; run_local "$@"; exit $?; }
+if ! sync_to "$host" "$root" "$name"; then
+  rm -rf "${HELD:-/x}"
+  remote_only && { echo "rtest: sync to $host failed (remote only)" >&2; exit 75; }
+  echo "rtest: sync to $host failed, running locally" >&2; run_local "$@"; exit $?
+fi
 args=$(printf '%q ' "$@")
 out=$(mktemp)
 # Merged (2>&1): the old `2>/dev/null` on this SSH call threw away whatever the remote cargo/ruby
@@ -44,6 +53,7 @@ summary=$(grep -E '^[0-9]+ runs, [0-9]+ assertions,' "$out" | tail -1)
 if [ -z "$summary" ] || [ "${summary%% *}" = 0 ]; then
   echo "rtest: $host reported no tests ran (${summary:-no summary line in its output}); treating the remote run as failed, rerunning locally" >&2
   rm -f "$out"
+  remote_only && { echo "rtest: not rerunning the whole suite on e14 (remote only)" >&2; exit 75; }
   run_local "$@"; exit $?
 fi
 # bin/test's own failure listing ("ClassName#test_name:", printed by the parent process, not a
@@ -56,4 +66,18 @@ if [ -z "$classes" ]; then exit "$rc"; fi
 files=$(cd "$root" && for c in $classes; do grep -rlE "^\s*class ${c}\b" test --include='*.rb' | head -1; done | sort -u)
 echo "rtest: $(echo "$classes" | wc -w | tr -d ' ') class(es) failed on $host; rerunning locally: $(echo $files)" >&2
 [ -n "$files" ] || exit 1
+if remote_only; then
+  # Test files that shell out to cargo would build the whole workspace on e14: rerun those remotely.
+  cargo_files=$(cd "$root" && grep -l '"cargo"' $files 2>/dev/null | tr '\n' ' ')
+  files=$(for f in $files; do case " $cargo_files " in *" $f "*) ;; *) echo "$f" ;; esac; done)
+  rc_remote=0
+  if [ -n "${cargo_files// /}" ]; then
+    echo "rtest: rerunning on $host (they run cargo): $cargo_files" >&2
+    "${SSH[@]}" "$host" "$(remote_env "$host") cd ~/tmp/rcargo/$name && \$SHELL -lc 'nice -n 5 bin/test $cargo_files'" 2>&1
+    rc_remote=$?
+  fi
+  rc_local=0
+  if [ -n "$files" ]; then run_local bin/test $files; rc_local=$?; fi
+  [ "$rc_remote" -eq 0 ] && [ "$rc_local" -eq 0 ]; exit $?
+fi
 run_local bin/test $files
