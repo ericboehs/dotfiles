@@ -3,10 +3,22 @@
 # Copy this to ~/bin/cmake-serial on gfew AND coop: bin/rbuild/remote.sh points both hosts' CMAKE
 # env var at it, and gfew (macOS, Homebrew) and coop (Linux, ~/.local/opt/cmake) keep the real
 # cmake at different paths, so this can't hardcode either one.
-args=(); skip=
-for a in "$@"; do
-  if [ -n "$skip" ]; then skip=; continue; fi
-  case $a in --parallel) args+=(--parallel 1); skip=1;; --parallel=*) args+=(--parallel 1);; *) args+=("$a");; esac
+# --parallel and -j both take an OPTIONAL number (bare --parallel/-j means "unlimited"); only
+# swallow the next argv as that number if it's actually one, so e.g. `--parallel --build .` doesn't
+# eat `--build`.
+args=(); all=("$@"); n=${#all[@]}; i=0
+while [ "$i" -lt "$n" ]; do
+  a=${all[$i]}
+  case $a in
+    --parallel|-j)
+      [ "$a" = -j ] && args+=(-j 1) || args+=(--parallel 1)
+      if [ $((i + 1)) -lt "$n" ] && [[ ${all[$((i + 1))]} =~ ^[0-9]+$ ]]; then i=$((i + 1)); fi
+      ;;
+    --parallel=*) args+=(--parallel 1) ;;
+    -j[0-9]*) args+=(-j1) ;;
+    *) args+=("$a") ;;
+  esac
+  i=$((i + 1))
 done
 # First cmake on PATH that isn't this script itself (CMAKE=~/bin/cmake-serial puts this script's
 # own dir on PATH too, so a naive `exec cmake` would just re-exec itself forever).
