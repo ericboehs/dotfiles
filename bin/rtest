@@ -112,7 +112,11 @@ done <<< "$classes"
 # An array throughout from here on, not a newline/space-joined string: a test file path with a
 # space in it (legal under test/, if unusual) would otherwise word-split into two nonexistent
 # paths wherever $files was expanded unquoted below (the cargo/local split, the rerun argv).
-if [ "${#files[@]}" -gt 0 ]; then mapfile -t files < <(printf '%s\n' "${files[@]}" | sort -u); fi
+if [ "${#files[@]}" -gt 0 ]; then
+  sorted=()
+  while IFS= read -r f; do sorted+=("$f"); done < <(printf '%s\n' "${files[@]}" | sort -u)
+  files=("${sorted[@]}")
+fi
 echo "rtest: $(echo "$classes" | wc -w | tr -d ' ') class(es) failed on $host; rerunning locally: ${files[*]}" >&2
 if [ "$missing" -gt 0 ]; then
   echo "rtest: $missing failed class(es) had no matching test file; can't rerun them, treating the run as failed" >&2
@@ -125,7 +129,7 @@ if remote_only; then
   # the remote-only promise this whole branch exists for.
   cargo_files=()
   if [ "${#files[@]}" -gt 0 ]; then
-    mapfile -t cargo_files < <(cd "$root" && grep -lE '\bcargo\b' "${files[@]}" 2>/dev/null)
+    while IFS= read -r f; do cargo_files+=("$f"); done < <(cd "$root" && grep -lE '\bcargo\b' "${files[@]}" 2>/dev/null)
   fi
   if [ "${#cargo_files[@]}" -gt 0 ]; then
     local_only=()
