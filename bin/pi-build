@@ -71,7 +71,10 @@ copy_catalog() {
     return 1
   fi
   mkdir -p "$data_rel"
-  rsync -a "$data_host:$remote_path/$data_rel/" "$data_rel/"
+  # || return 1: copy_catalog runs as `have_catalog || copy_catalog`, so set -e is off in here —
+  # without this, a failed rsync (network drop mid-copy, etc.) still fell through to "copied" below
+  # and then build:offline, reporting success over a missing or partial catalog.
+  rsync -a "$data_host:$remote_path/$data_rel/" "$data_rel/" || { say "rsync from $data_host failed"; return 1; }
   say "copied the model catalog from $data_host"
 }
 
