@@ -138,7 +138,8 @@ if remote_only; then
       for cf in "${cargo_files[@]}"; do [ "$f" = "$cf" ] && { cargo=1; break; }; done
       [ -n "$cargo" ] || local_only+=("$f")
     done
-    files=("${local_only[@]}")
+    files=()
+    if [ "${#local_only[@]}" -gt 0 ]; then files=("${local_only[@]}"); fi
   fi
   rc_remote=0
   if [ "${#cargo_files[@]}" -gt 0 ]; then
