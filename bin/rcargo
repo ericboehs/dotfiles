@@ -14,8 +14,10 @@ name=$(basename "$root")
 if [ -n "${RCARGO_HOST:-}" ]; then order=("$RCARGO_HOST" local)
 elif [ -n "${CONTRACT_FRONT:-}${CONTRACT_STRICT:-}" ]; then order=(local)
 else order=(gfew coop local); fi
-if remote_only && [ "${order[*]}" != local ] && [ "${RCARGO_HOST:-}" != local ]; then
-  wait_remote "${order[@]/local/}"
+if remote_only && [ -z "${CONTRACT_FRONT:-}${CONTRACT_STRICT:-}" ]; then
+  # RCARGO_HOST=local is ignored here too: lanes may pin gfew or coop, never e14.
+  case ${RCARGO_HOST:-} in gfew|coop) order=("$RCARGO_HOST") ;; *) order=(gfew coop) ;; esac
+  wait_remote "${order[@]}"
 else
   pick_host "${order[@]}"
 fi
