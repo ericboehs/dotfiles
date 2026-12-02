@@ -42,7 +42,11 @@ if [ "$host" = local ]; then
 fi
 sync_to "$host" "$root" "$name" || { echo "rcargo: sync to $host failed" >&2; exit 3; }
 out=$(mktemp)
-"${SSH[@]}" "$host" "$(remote_env "$host" "$name") cd ~/tmp/rcargo/\"$name\"/rust && \$SHELL $(shell_lc nice -n 5 cargo "$@")" \
+# remote_env's exports go inside the -lc script, not before $SHELL is invoked: $SHELL -lc is a
+# login shell (-l), which re-reads the remote's profile and can reset PATH/TMPDIR/CMAKE — setting
+# them inside -lc means they're the last word, after the profile, not before it.
+inner="$(remote_env "$host" "$name") nice -n 5 cargo $(printf '%q ' "$@")"
+"${SSH[@]}" "$host" "cd ~/tmp/rcargo/\"$name\"/rust && \$SHELL $(quote_lc "$inner")" \
   2>&1 | tee "$out"
 rc=${PIPESTATUS[0]}
 # A build-script/link failure (bad toolchain, missing cmake/libclang, a full disk on the remote

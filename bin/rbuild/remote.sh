@@ -83,18 +83,22 @@ take_slot() {
   return 1
 }
 
-# shell_lc CMD...: an `-lc ...` argument pair for `$SHELL`, safe to splice into a remote command
-# string as `\$SHELL $(shell_lc CMD...)` (the caller keeps writing a literal, escaped `\$SHELL` so
+# quote_lc SCRIPT: an `-lc ...` argument pair for `$SHELL`, safe to splice into a remote command
+# string as `\$SHELL $(quote_lc SCRIPT)` (the caller keeps writing a literal, escaped `\$SHELL` so
 # it survives local expansion and reaches the remote login shell as plain text; see rcargo/rtest).
-# `printf %q` only promises safety for the *one* shell that reads its output, but CMD passes
+# `printf %q` only promises safety for the *one* shell that reads its output, but SCRIPT passes
 # through two: ssh's login shell first (which hands this whole string to `$SHELL -lc` as one arg),
-# then `$SHELL -lc` itself. A `'` or newline in CMD would close a quoted '...$args...' one shell
-# level too early; quoting the whole inner command once more, as its own %q token, makes the login
-# shell pass it through untouched so only `$SHELL -lc` ever interprets it. See bin/rbuild/test.sh.
+# then `$SHELL -lc` itself. A `'` or newline in SCRIPT would close a quoted '...' one shell level
+# too early; quoting SCRIPT once more here, as its own %q token, makes the login shell pass it
+# through untouched so only `$SHELL -lc` ever interprets it. See bin/rbuild/test.sh.
+quote_lc() { printf -- '-lc %q' "$1"; }
+
+# shell_lc CMD...: quote_lc for an argv instead of an already-built script string, used when
+# there's no shell syntax (exports, &&, ;) to preserve — just a command and its args.
 shell_lc() {
   local inner
   inner=$(printf '%q ' "$@")
-  printf -- '-lc %q' "$inner"
+  quote_lc "$inner"
 }
 
 reachable() { "${SSH[@]}" "$1" true 2>/dev/null; }
@@ -159,6 +163,12 @@ remote_env() {
     # "No space left on device" even though the espeak-rs-sys build itself is fine. TMPDIR on the
     # real disk (under this worktree's own tmp/, which sync_to's --exclude tmp leaves alone) routes
     # around that without touching /tmp.
-    coop) echo "$common mkdir -p \$HOME/tmp/rcargo/\"$name\"/cc-tmp; export TMPDIR=\$HOME/tmp/rcargo/\"$name\"/cc-tmp PATH=\$HOME/.local/opt/cmake/bin:\$PATH CMAKE=\$HOME/bin/cmake-serial CMAKE_BUILD_PARALLEL_LEVEL=1 LIBCLANG_PATH=\$HOME/tmp/spikes/voice-s3/clang-venv/lib/python3.14/site-packages/clang/native BINDGEN_EXTRA_CLANG_ARGS=-I/usr/lib/gcc/x86_64-linux-gnu/14/include BUNDLE_PATH=\$HOME/Code/github.com/ericboehs/botsun/.bundle/bundle;" ;;
+    # cc-tmp is rm -rf'd before the mkdir, not just mkdir -p'd: it was never cleaned between runs,
+    # so TryCompile/bindgen scratch files from every past build on this worktree dir accumulated
+    # there, working against the exact "No space left on device" problem TMPDIR was routed here to
+    # avoid in the first place.
+    # LIBCLANG_PATH still points into tmp/spikes/voice-s3's venv (not this repo's to fix: a stable
+    # home for it would need an actual relocation on coop, a live-host change out of scope here).
+    coop) echo "$common rm -rf \$HOME/tmp/rcargo/\"$name\"/cc-tmp; mkdir -p \$HOME/tmp/rcargo/\"$name\"/cc-tmp; export TMPDIR=\$HOME/tmp/rcargo/\"$name\"/cc-tmp PATH=\$HOME/.local/opt/cmake/bin:\$PATH CMAKE=\$HOME/bin/cmake-serial CMAKE_BUILD_PARALLEL_LEVEL=1 LIBCLANG_PATH=\$HOME/tmp/spikes/voice-s3/clang-venv/lib/python3.14/site-packages/clang/native BINDGEN_EXTRA_CLANG_ARGS=-I/usr/lib/gcc/x86_64-linux-gnu/14/include BUNDLE_PATH=\$HOME/Code/github.com/ericboehs/botsun/.bundle/bundle;" ;;
   esac
 }

@@ -58,7 +58,11 @@ out=$(mktemp)
 # Merged (2>&1): the old `2>/dev/null` on this SSH call threw away whatever the remote cargo/ruby
 # process wrote to its own stderr (bundler errors, panics before any test ran) — exactly the detail
 # needed to tell a real "0 runs" failure from a healthy empty-diff run.
-"${SSH[@]}" "$host" "$(remote_env "$host" "$name") cd ~/tmp/rcargo/\"$name\" && \$SHELL $(shell_lc nice -n 5 "$@")" \
+# remote_env's exports go inside the -lc script, not before $SHELL is invoked: $SHELL -lc is a
+# login shell (-l), which re-reads the remote's profile and can reset PATH/TMPDIR/CMAKE — setting
+# them inside -lc means they're the last word, after the profile, not before it.
+inner="$(remote_env "$host" "$name") nice -n 5 $(printf '%q ' "$@")"
+"${SSH[@]}" "$host" "cd ~/tmp/rcargo/\"$name\" && \$SHELL $(quote_lc "$inner")" \
   2>&1 | tee "$out"
 rc=${PIPESTATUS[0]}
 # Slot released by remote.sh's EXIT trap, not here: a failed class list below can still need
@@ -111,7 +115,8 @@ if remote_only; then
   rc_remote=0
   if [ -n "${cargo_files// /}" ]; then
     echo "rtest: rerunning on $host (they run cargo): $cargo_files" >&2
-    "${SSH[@]}" "$host" "$(remote_env "$host" "$name") cd ~/tmp/rcargo/\"$name\" && \$SHELL $(shell_lc nice -n 5 bin/test $cargo_files)" 2>&1
+    inner="$(remote_env "$host" "$name") nice -n 5 bin/test $(printf '%q ' $cargo_files)"
+    "${SSH[@]}" "$host" "cd ~/tmp/rcargo/\"$name\" && \$SHELL $(quote_lc "$inner")" 2>&1
     rc_remote=$?
   fi
   rc_local=0
