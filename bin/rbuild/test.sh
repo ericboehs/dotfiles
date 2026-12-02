@@ -10,6 +10,8 @@
 #   5. bin/rtest: an absolute $root/bin/test must still reach the remote host as the relative
 #      "bin/test", not as a local path that doesn't exist there (or resolves to another checkout).
 #   6. a dead-pid stale lock being reaped by two racers must still never give both a slot.
+#   7. bin/rtest: a failed test file path with a space in it must survive the local rerun and the
+#      cargo/local split as one argument, not word-split into two nonexistent paths.
 # None of this touches a real host or the real $LOCKS cache (every test overrides LOCKS to a
 # throwaway tmp dir after sourcing remote.sh, which hardcodes it on source). Tests 4+ that exercise
 # bin/rtest itself also override HOME to a throwaway dir (remote.sh picks $LOCKS from $HOME on
@@ -92,7 +94,9 @@ SH
   chmod +x "$work/stubs/ssh" "$work/stubs/rsync"
   cat > "$work/repo/bin/test" <<'SH'
 #!/bin/bash
-[ -n "${LOCAL_LOG:-}" ] && printf 'LOCAL_RUN:%s\n' "$*" >> "$LOCAL_LOG"
+# argc logged too, not just $*: $* joins args with a space either way, so it can't tell a single
+# "a b" argument from the word-split "a" "b" pair a caller bug would send instead.
+[ -n "${LOCAL_LOG:-}" ] && printf 'LOCAL_RUN argc=%d:%s\n' "$#" "$*" >> "$LOCAL_LOG"
 printf '%s\n' "${LOCAL_OUT:-0 runs, 0 assertions, 0 failures, 0 errors}"
 exit "${LOCAL_RC:-0}"
 SH
@@ -131,10 +135,60 @@ test_rtest_normal_failure_reruns() {
   else
     fail "0-runs condition: never reached the failed-class rerun path (err: $(cat "$err"))"
   fi
-  if grep -q 'LOCAL_RUN:.*test/foo_test\.rb' "$work/local.log" 2>/dev/null; then
+  if grep -q 'LOCAL_RUN.*test/foo_test\.rb' "$work/local.log" 2>/dev/null; then
     pass "0-runs condition: reran the failed file locally"
   else
     fail "0-runs condition: did not rerun test/foo_test.rb locally"
+  fi
+}
+
+# --- 7. a failed test file with a space in its name isn't word-split on rerun -------------------
+test_rtest_space_filenames() {
+  local work="$tmp/rtest_space" rtest="$here/../rtest" rc
+  rtest_fixture "$work"
+  cat > "$work/repo/test/foo bar_test.rb" <<'RB'
+class FooBarTest < Minitest::Test
+end
+RB
+  cat > "$work/repo/test/cargo helper_test.rb" <<'RB'
+class CargoHelperTest < Minitest::Test
+  system("cargo test")
+end
+RB
+  (
+    cd "$work/repo" || exit 99
+    export HOME="$work/home" PATH="$work/stubs:$PATH"
+    export RBUILD_REMOTE_ONLY=1 RTEST_HOST=gfew
+    export SSH_LOG="$work/ssh.log" LOCAL_LOG="$work/local.log" LOCAL_RC=0
+    export REMOTE_RC=1 REMOTE_OUT=$'FooBarTest#test_a:\nCargoHelperTest#test_b:\n5 runs, 5 assertions, 2 failures, 0 errors\n'
+    bash "$rtest" bin/test "test/foo bar_test.rb" "test/cargo helper_test.rb"
+  ) >"$work/out" 2>"$work/err"
+  rc=$?
+  if grep -qF 'LOCAL_RUN argc=1:test/foo bar_test.rb' "$work/local.log" 2>/dev/null; then
+    pass "space filenames: the local rerun received the spaced path as one argument"
+  else
+    fail "space filenames: the local rerun word-split the spaced path (log: $(cat "$work/local.log" 2>/dev/null))"
+  fi
+  # If the spaced path had split into two nonexistent file args, grep -l on them would silently
+  # match nothing (2>/dev/null): cargo_files would end up empty and this message would never
+  # print at all, same as it didn't before this fix (verified: reverting it reproduces exactly
+  # that — rc 0, no "rerunning on gfew" line, no cargo rerun attempted).
+  if grep -qF 'rerunning on gfew (they run cargo):' "$work/err"; then
+    pass "space filenames: the cargo-file grep still found the spaced cargo test path"
+  else
+    fail "space filenames: the cargo rerun never fired — the spaced path split into nonexistent args (err: $(cat "$work/err"))"
+  fi
+  if grep -qF 'cargo helper_test.rb' "$work/local.log" 2>/dev/null; then
+    fail "space filenames: the cargo-only file also ran locally (local.log: $(cat "$work/local.log"))"
+  else
+    pass "space filenames: the cargo-only file was excluded from the local rerun"
+  fi
+  # rc 0 would mean this never reached rc_remote/rc_local at all (e.g. the old code's cargo/local
+  # split silently dropping both files): assert it actually ran both reruns and reported failure.
+  if [ "$rc" -ne 0 ]; then
+    pass "space filenames: the overall rerun still reports the (stubbed) local/cargo failure"
+  else
+    fail "space filenames: exited 0 without actually rerunning anything"
   fi
 }
 
@@ -299,6 +353,8 @@ echo "0-runs condition (bin/rtest: a normal failure must reach the failed-class 
 test_rtest_normal_failure_reruns
 echo "absolute path (bin/rtest: \$root/bin/test must be sent as bin/test)"
 test_rtest_absolute_path
+echo "space filenames (bin/rtest: a spaced path isn't word-split on rerun)"
+test_rtest_space_filenames
 echo "signals (bin/rbuild/remote.sh: Ctrl-C/TERM during a held slot)"
 test_signals
 echo "take_slot race (bin/rbuild/remote.sh: concurrent lock acquisition)"

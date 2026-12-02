@@ -103,37 +103,50 @@ rm -f "$out"
 if [ -z "$classes" ]; then exit "$rc"; fi
 # missing counts classes whose file grep found nothing: a class failure that can't be rerun
 # anywhere must not quietly read as "everything that could run, passed".
-files="" missing=0
+files=() missing=0
 while IFS= read -r c; do
   [ -n "$c" ] || continue
   f=$(cd "$root" && grep -rlE "^\s*class ${c//:/\\:}\b" test --include='*.rb' | head -1)
-  if [ -n "$f" ]; then files="$files
-$f"; else missing=$((missing + 1)); fi
+  if [ -n "$f" ]; then files+=("$f"); else missing=$((missing + 1)); fi
 done <<< "$classes"
-files=$(printf '%s\n' "$files" | sed '/^$/d' | sort -u)
-echo "rtest: $(echo "$classes" | wc -w | tr -d ' ') class(es) failed on $host; rerunning locally: $(echo $files)" >&2
+# An array throughout from here on, not a newline/space-joined string: a test file path with a
+# space in it (legal under test/, if unusual) would otherwise word-split into two nonexistent
+# paths wherever $files was expanded unquoted below (the cargo/local split, the rerun argv).
+if [ "${#files[@]}" -gt 0 ]; then mapfile -t files < <(printf '%s\n' "${files[@]}" | sort -u); fi
+echo "rtest: $(echo "$classes" | wc -w | tr -d ' ') class(es) failed on $host; rerunning locally: ${files[*]}" >&2
 if [ "$missing" -gt 0 ]; then
   echo "rtest: $missing failed class(es) had no matching test file; can't rerun them, treating the run as failed" >&2
 fi
-[ -n "$files" ] || [ "$missing" -gt 0 ] || exit 1
+[ "${#files[@]}" -gt 0 ] || [ "$missing" -gt 0 ] || exit 1
 if remote_only; then
   # Test files that shell out to cargo would build the whole workspace on e14: rerun those remotely.
   # Word-boundary, not a literal '"cargo"': that missed 'cargo' (single-quoted), %w[cargo ...],
   # and system("cargo test") — any test file like that built the workspace on e14 anyway, breaking
   # the remote-only promise this whole branch exists for.
-  cargo_files=$(cd "$root" && grep -lE '\bcargo\b' $files 2>/dev/null | tr '\n' ' ')
-  files=$(printf '%s\n' $files | grep -vxF -f <(printf '%s\n' $cargo_files) || true)
+  cargo_files=()
+  if [ "${#files[@]}" -gt 0 ]; then
+    mapfile -t cargo_files < <(cd "$root" && grep -lE '\bcargo\b' "${files[@]}" 2>/dev/null)
+  fi
+  if [ "${#cargo_files[@]}" -gt 0 ]; then
+    local_only=()
+    for f in "${files[@]}"; do
+      cargo=
+      for cf in "${cargo_files[@]}"; do [ "$f" = "$cf" ] && { cargo=1; break; }; done
+      [ -n "$cargo" ] || local_only+=("$f")
+    done
+    files=("${local_only[@]}")
+  fi
   rc_remote=0
-  if [ -n "${cargo_files// /}" ]; then
-    echo "rtest: rerunning on $host (they run cargo): $cargo_files" >&2
-    inner="$(remote_env "$host" "$name") nice -n 5 bin/test $(printf '%q ' $cargo_files)"
+  if [ "${#cargo_files[@]}" -gt 0 ]; then
+    echo "rtest: rerunning on $host (they run cargo): ${cargo_files[*]}" >&2
+    inner="$(remote_env "$host" "$name") nice -n 5 bin/test $(printf '%q ' "${cargo_files[@]}")"
     "${SSH[@]}" "$host" "cd ~/tmp/rcargo/\"$name\" && \$SHELL $(quote_lc "$inner")" 2>&1
     rc_remote=$?
   fi
   rc_local=0
-  if [ -n "$files" ]; then run_local bin/test $files; rc_local=$?; fi
+  if [ "${#files[@]}" -gt 0 ]; then run_local bin/test "${files[@]}"; rc_local=$?; fi
   [ "$rc_remote" -eq 0 ] && [ "$rc_local" -eq 0 ] && [ "$missing" -eq 0 ]; exit $?
 fi
 rc_local=0
-if [ -n "$files" ]; then run_local bin/test $files; rc_local=$?; fi
+if [ "${#files[@]}" -gt 0 ]; then run_local bin/test "${files[@]}"; rc_local=$?; fi
 [ "$rc_local" -eq 0 ] && [ "$missing" -eq 0 ]
