@@ -21,6 +21,7 @@ set -uo pipefail
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 # shellcheck source=bin/rbuild/remote.sh
 source "$here/remote.sh"
+sh_under_test=${RBUILD_TEST_BASH:-bash}
 
 fails=0
 pass() { printf '  ok   - %s\n' "$1"; }
@@ -52,7 +53,7 @@ SH
   injected="it's \$(touch $work/PWNED) ; echo pwned"
   cmd="cd /tmp && \$SHELL $(shell_lc nice -n 5 cargo "$injected")"
   out="$work/out"; err="$work/err"
-  SHELL="$work/shell_stub" PATH="$work:$PATH" bash -c "$cmd" >"$out" 2>"$err"
+  SHELL="$work/shell_stub" PATH="$work:$PATH" "$sh_under_test" -c "$cmd" >"$out" 2>"$err"
 
   if [ -e "$work/PWNED" ]; then
     fail "quoting: injected \$(...) executed"
@@ -122,7 +123,7 @@ test_rtest_normal_failure_reruns() {
     # test, same as a healthy run that just found failures — this must NOT read as a broken
     # remote run (bin/test:290 only exits nonzero on 0 runs when every shard crashed).
     export REMOTE_RC=1 REMOTE_OUT=$'Run options: ...\nFooTest#test_bar:\n  boom\n5 runs, 5 assertions, 1 failures, 0 errors\n'
-    bash "$rtest" bin/test test/foo_test.rb
+    "$sh_under_test" "$rtest" bin/test test/foo_test.rb
   ) >"$out" 2>"$err"
   rc=$?
   if [ "$rc" != 75 ]; then
@@ -161,7 +162,7 @@ RB
     export RBUILD_REMOTE_ONLY=1 RTEST_HOST=gfew
     export SSH_LOG="$work/ssh.log" LOCAL_LOG="$work/local.log" LOCAL_RC=0
     export REMOTE_RC=1 REMOTE_OUT=$'FooBarTest#test_a:\nCargoHelperTest#test_b:\n5 runs, 5 assertions, 2 failures, 0 errors\n'
-    bash "$rtest" bin/test "test/foo bar_test.rb" "test/cargo helper_test.rb"
+    "$sh_under_test" "$rtest" bin/test "test/foo bar_test.rb" "test/cargo helper_test.rb"
   ) >"$work/out" 2>"$work/err"
   rc=$?
   if grep -qF 'LOCAL_RUN argc=1:test/foo bar_test.rb' "$work/local.log" 2>/dev/null; then
@@ -204,7 +205,7 @@ test_rtest_absolute_path() {
     export RTEST_HOST=gfew
     export SSH_LOG="$work/ssh.log"
     export REMOTE_RC=0 REMOTE_OUT=$'3 runs, 3 assertions, 0 failures, 0 errors\n'
-    bash "$rtest" "$abspath"
+    "$sh_under_test" "$rtest" "$abspath"
   ) >"$work/out" 2>"$work/err"
   rc=$?
   if [ "$rc" -eq 0 ]; then
@@ -363,8 +364,14 @@ echo "stale reap (bin/rbuild/remote.sh: a dead-pid lock reaped by racers)"
 test_stale_reap
 
 if [ "$fails" -eq 0 ]; then
-  echo "all checks passed"
+  echo "all checks passed (${sh_under_test}: $("$sh_under_test" -c 'echo "$BASH_VERSION"'))"
 else
-  echo "$fails check(s) failed" >&2
+  echo "$fails check(s) failed (${sh_under_test})" >&2
   exit 1
+fi
+if [ -z "${RBUILD_TEST_BASH:-}" ] && [ -x /bin/bash ] &&
+  [ "$(/bin/bash -c 'echo "$BASH_VERSION"')" != "$(bash -c 'echo "$BASH_VERSION"')" ]; then
+  echo
+  echo "again under /bin/bash (macOS ships 3.2: no mapfile, no empty \"\${a[@]}\" under set -u)"
+  RBUILD_TEST_BASH=/bin/bash exec /bin/bash "$0" "$@"
 fi
