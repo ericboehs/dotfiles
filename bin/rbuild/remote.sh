@@ -9,7 +9,10 @@ case "$(uname)" in
   Darwin) LOCKS=$HOME/Library/Caches/rbuild/locks ;;
   *) LOCKS=${XDG_CACHE_HOME:-$HOME/.cache}/rbuild/locks ;;
 esac
-SSH=(ssh -o ClearAllForwardings=yes -o ConnectTimeout=5 -o BatchMode=yes)
+# ServerAlive*: without these, a sleeping gfew or a dropped network leaves ssh hanging instead of
+# erroring out, holding the slot forever (the remote cargo/test process, now orphaned, keeps
+# running too — reaping that is a separate, not-cheap problem).
+SSH=(ssh -o ClearAllForwardings=yes -o ConnectTimeout=5 -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
 mkdir -p "$LOCKS"
 
 # coop gets a second slot while gfew is unreachable (GFEW_DOWN, set by pick_host when it finds gfew down).
