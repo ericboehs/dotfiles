@@ -22,4 +22,15 @@ if [ "$host" = local ]; then
 fi
 sync_to "$host" "$root" "$name" || { echo "rcargo: sync to $host failed" >&2; exit 3; }
 args=$(printf '%q ' "$@")
-"${SSH[@]}" "$host" "$(remote_env "$host") cd ~/tmp/rcargo/$name/rust && \$SHELL -lc 'nice -n 5 cargo $args'"
+out=$(mktemp)
+"${SSH[@]}" "$host" "$(remote_env "$host") cd ~/tmp/rcargo/$name/rust && \$SHELL -lc 'nice -n 5 cargo $args'" \
+  2>&1 | tee "$out"
+rc=${PIPESTATUS[0]}
+# A build-script/link failure (bad toolchain, missing cmake/libclang, a full disk on the remote
+# host…) looks nothing like a real test or clippy failure in the code; say so plainly so it isn't
+# mistaken for one.
+if [ "$rc" -ne 0 ] && grep -qE 'failed to run custom build command|build script failed, must exit now|error: linking with .* failed|No space left on device' "$out"; then
+  echo "rcargo: cargo failed at a build-script/link step on $host (a host toolchain/env/disk problem, not your code) — see output above" >&2
+fi
+rm -f "$out"
+exit "$rc"
