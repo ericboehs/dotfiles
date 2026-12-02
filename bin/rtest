@@ -65,12 +65,26 @@ fi
 # shard log) is already in $out — no need to go back over SSH for a shard log, which used to assume
 # slot 0 and silently found nothing whenever TestSlot picked 1 or 2 (coop runs several lanes'
 # worktrees at once, so slot 0 is often already held).
-classes=$(grep -oE '^[A-Z][A-Za-z0-9]+Test#test_[A-Za-z0-9_?!]+' "$out" | cut -d'#' -f1 | sort -u)
+# Namespaced classes (Foo::BarTest#...) didn't match the old [A-Za-z0-9]+ class-name charset, so
+# their failures were silently dropped off "classes" below and never rerun locally.
+classes=$(grep -oE '^[A-Z][A-Za-z0-9:]*Test#test_[A-Za-z0-9_?!]+' "$out" | cut -d'#' -f1 | sort -u)
 rm -f "$out"
 if [ -z "$classes" ]; then exit "$rc"; fi
-files=$(cd "$root" && for c in $classes; do grep -rlE "^\s*class ${c}\b" test --include='*.rb' | head -1; done | sort -u)
+# missing counts classes whose file grep found nothing: a class failure that can't be rerun
+# anywhere must not quietly read as "everything that could run, passed".
+files="" missing=0
+while IFS= read -r c; do
+  [ -n "$c" ] || continue
+  f=$(cd "$root" && grep -rlE "^\s*class ${c//:/\\:}\b" test --include='*.rb' | head -1)
+  if [ -n "$f" ]; then files="$files
+$f"; else missing=$((missing + 1)); fi
+done <<< "$classes"
+files=$(printf '%s\n' "$files" | sed '/^$/d' | sort -u)
 echo "rtest: $(echo "$classes" | wc -w | tr -d ' ') class(es) failed on $host; rerunning locally: $(echo $files)" >&2
-[ -n "$files" ] || exit 1
+if [ "$missing" -gt 0 ]; then
+  echo "rtest: $missing failed class(es) had no matching test file; can't rerun them, treating the run as failed" >&2
+fi
+[ -n "$files" ] || [ "$missing" -gt 0 ] || exit 1
 if remote_only; then
   # Test files that shell out to cargo would build the whole workspace on e14: rerun those remotely.
   cargo_files=$(cd "$root" && grep -l '"cargo"' $files 2>/dev/null | tr '\n' ' ')
@@ -83,6 +97,8 @@ if remote_only; then
   fi
   rc_local=0
   if [ -n "$files" ]; then run_local bin/test $files; rc_local=$?; fi
-  [ "$rc_remote" -eq 0 ] && [ "$rc_local" -eq 0 ]; exit $?
+  [ "$rc_remote" -eq 0 ] && [ "$rc_local" -eq 0 ] && [ "$missing" -eq 0 ]; exit $?
 fi
-run_local bin/test $files
+rc_local=0
+if [ -n "$files" ]; then run_local bin/test $files; rc_local=$?; fi
+[ "$rc_local" -eq 0 ] && [ "$missing" -eq 0 ]
