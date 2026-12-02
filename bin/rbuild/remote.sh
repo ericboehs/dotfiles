@@ -30,6 +30,20 @@ take_slot() {
   return 1
 }
 
+# shell_lc CMD...: an `-lc ...` argument pair for `$SHELL`, safe to splice into a remote command
+# string as `\$SHELL $(shell_lc CMD...)` (the caller keeps writing a literal, escaped `\$SHELL` so
+# it survives local expansion and reaches the remote login shell as plain text; see rcargo/rtest).
+# `printf %q` only promises safety for the *one* shell that reads its output, but CMD passes
+# through two: ssh's login shell first (which hands this whole string to `$SHELL -lc` as one arg),
+# then `$SHELL -lc` itself. A `'` or newline in CMD would close a quoted '...$args...' one shell
+# level too early; quoting the whole inner command once more, as its own %q token, makes the login
+# shell pass it through untouched so only `$SHELL -lc` ever interprets it. See bin/rbuild/test.sh.
+shell_lc() {
+  local inner
+  inner=$(printf '%q ' "$@")
+  printf -- '-lc %q' "$inner"
+}
+
 reachable() { "${SSH[@]}" "$1" true 2>/dev/null; }
 
 # pick_host CANDIDATES...: sets HOST to the first reachable host with a free slot (holding it in

@@ -30,9 +30,8 @@ if [ "$host" = local ]; then
   nice -n 10 heavy cargo "$@"; exit $?
 fi
 sync_to "$host" "$root" "$name" || { echo "rcargo: sync to $host failed" >&2; exit 3; }
-args=$(printf '%q ' "$@")
 out=$(mktemp)
-"${SSH[@]}" "$host" "$(remote_env "$host") cd ~/tmp/rcargo/$name/rust && \$SHELL -lc 'nice -n 5 cargo $args'" \
+"${SSH[@]}" "$host" "$(remote_env "$host") cd ~/tmp/rcargo/$name/rust && \$SHELL $(shell_lc nice -n 5 cargo "$@")" \
   2>&1 | tee "$out"
 rc=${PIPESTATUS[0]}
 # A build-script/link failure (bad toolchain, missing cmake/libclang, a full disk on the remote
