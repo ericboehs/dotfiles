@@ -33,7 +33,14 @@ lock_stale() {
     ! kill -0 "$pid" 2>/dev/null
     return
   fi
-  mtime=$(stat -f %m "$d" 2>/dev/null || stat -c %Y "$d" 2>/dev/null) || return 1
+  # stat -f/-c by uname, not a `||` fallback: on a Linux origin, GNU stat rejects the BSD -f %m
+  # flag and prints its own usage/error text, which the `||`-appended `stat -c %Y` output then
+  # turns into a multi-line $mtime — the arithmetic below aborts the whole script on that.
+  case "$(uname)" in
+    Darwin) mtime=$(stat -f %m "$d" 2>/dev/null) ;;
+    *) mtime=$(stat -c %Y "$d" 2>/dev/null) ;;
+  esac
+  [ -n "$mtime" ] || return 1
   [ "$(( $(date +%s) - mtime ))" -ge 10 ]
 }
 
