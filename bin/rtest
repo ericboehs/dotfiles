@@ -59,10 +59,14 @@ rc=${PIPESTATUS[0]}
 # another remote run (the cargo-file rerun further down), which needs this same slot held.
 # bin/test's own summary line ("N runs, M assertions, ... (K processes...)") is the one way to tell
 # a real run from one where every shard died before any test ran (sandbox/bundle/toolchain break on
-# the remote host): 0 runs there must never read as "nothing failed".
-summary=$(grep -E '^[0-9]+ runs, [0-9]+ assertions,' "$out" | tail -1)
-if [ -z "$summary" ] || [ "${summary%% *}" = 0 ]; then
-  echo "rtest: $host reported no tests ran (${summary:-no summary line in its output}); treating the remote run as failed, rerunning locally" >&2
+# the remote host). "0 runs" by itself is NOT that signal: an explicit, possibly-empty file list
+# (this worktree's git diff found nothing worth testing) can legitimately run and report 0 runs
+# with rc 0, and that's a healthy pass, not a failure. ANSI colour codes are stripped first so a
+# coloured summary line still matches the anchored ^[0-9] — unstripped, that's a false "missing
+# summary", not a real one.
+summary=$(sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "$out" | grep -E '^[0-9]+ runs, [0-9]+ assertions,' | tail -1)
+if [ "$rc" -ne 0 ] || [ -z "$summary" ]; then
+  echo "rtest: $host exited $rc (${summary:-no summary line in its output}); treating the remote run as failed, rerunning locally" >&2
   rm -f "$out"
   remote_only && { echo "rtest: not rerunning the whole suite on e14 (remote only)" >&2; exit 75; }
   run_local "$@"; exit $?
