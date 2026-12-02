@@ -16,6 +16,7 @@ here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/rbuild
 source "$here/remote.sh"
 root=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "rtest: not in a git worktree" >&2; exit 2; }
 name=$(basename "$root")
+name_ok "$name" || { echo "rtest: worktree dir name '$name' isn't safe for a remote path" >&2; exit 2; }
 [ $# -gt 0 ] || { sed -n '2,9p' "$0"; exit 2; }
 
 run_local() {
@@ -41,7 +42,7 @@ out=$(mktemp)
 # Merged (2>&1): the old `2>/dev/null` on this SSH call threw away whatever the remote cargo/ruby
 # process wrote to its own stderr (bundler errors, panics before any test ran) — exactly the detail
 # needed to tell a real "0 runs" failure from a healthy empty-diff run.
-"${SSH[@]}" "$host" "$(remote_env "$host") cd ~/tmp/rcargo/$name && \$SHELL $(shell_lc nice -n 5 "$@")" \
+"${SSH[@]}" "$host" "$(remote_env "$host" "$name") cd ~/tmp/rcargo/\"$name\" && \$SHELL $(shell_lc nice -n 5 "$@")" \
   2>&1 | tee "$out"
 rc=${PIPESTATUS[0]}
 rm -rf "${HELD:-/x}"; HELD=
@@ -72,7 +73,7 @@ if remote_only; then
   rc_remote=0
   if [ -n "${cargo_files// /}" ]; then
     echo "rtest: rerunning on $host (they run cargo): $cargo_files" >&2
-    "${SSH[@]}" "$host" "$(remote_env "$host") cd ~/tmp/rcargo/$name && \$SHELL $(shell_lc nice -n 5 bin/test $cargo_files)" 2>&1
+    "${SSH[@]}" "$host" "$(remote_env "$host" "$name") cd ~/tmp/rcargo/\"$name\" && \$SHELL $(shell_lc nice -n 5 bin/test $cargo_files)" 2>&1
     rc_remote=$?
   fi
   rc_local=0

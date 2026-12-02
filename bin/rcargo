@@ -11,6 +11,7 @@ here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/rbuild
 source "$here/remote.sh"
 root=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "rcargo: not in a git worktree" >&2; exit 2; }
 name=$(basename "$root")
+name_ok "$name" || { echo "rcargo: worktree dir name '$name' isn't safe for a remote path" >&2; exit 2; }
 if [ -n "${RCARGO_HOST:-}" ]; then order=("$RCARGO_HOST" local)
 elif [ -n "${CONTRACT_FRONT:-}${CONTRACT_STRICT:-}" ]; then order=(local)
 else order=(gfew coop local); fi
@@ -31,7 +32,7 @@ if [ "$host" = local ]; then
 fi
 sync_to "$host" "$root" "$name" || { echo "rcargo: sync to $host failed" >&2; exit 3; }
 out=$(mktemp)
-"${SSH[@]}" "$host" "$(remote_env "$host") cd ~/tmp/rcargo/$name/rust && \$SHELL $(shell_lc nice -n 5 cargo "$@")" \
+"${SSH[@]}" "$host" "$(remote_env "$host" "$name") cd ~/tmp/rcargo/\"$name\"/rust && \$SHELL $(shell_lc nice -n 5 cargo "$@")" \
   2>&1 | tee "$out"
 rc=${PIPESTATUS[0]}
 # A build-script/link failure (bad toolchain, missing cmake/libclang, a full disk on the remote

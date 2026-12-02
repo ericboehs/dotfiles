@@ -117,16 +117,23 @@ wait_remote() {
 # remote_only: true when this run must not fall back to e14.
 remote_only() { [ -n "${RBUILD_REMOTE_ONLY:-}" ]; }
 
+# name_ok NAME: true if NAME (the worktree dir basename) is safe to splice, unquoted, into a
+# remote path (sync_to's ssh/rsync args, remote_env's coop TMPDIR). Callers still quote it too
+# (defence in depth), but this is what stops a worktree dir with a space or shell metacharacter
+# in its name from landing outside tmp/rcargo or splitting an rsync/ssh argument.
+name_ok() { case $1 in '') return 1 ;; *[!A-Za-z0-9._-]*) return 1 ;; *) return 0 ;; esac; }
+
 sync_to() {
   local host=$1 root=$2 name=$3
-  "${SSH[@]}" "$host" "mkdir -p tmp/rcargo/$name" || return 1
+  name_ok "$name" || { echo "rbuild: refusing to sync: worktree dir name '$name' isn't safe for a remote path" >&2; return 1; }
+  "${SSH[@]}" "$host" "mkdir -p \"tmp/rcargo/$name\"" || return 1
   rsync -e "${SSH[*]}" -a --delete --exclude target --exclude .git --exclude tmp --exclude node_modules --exclude ios/build \
     --exclude .bundle "$root/" "$host:tmp/rcargo/$name/"
 }
 
 # The env a remote command starts with: lane cargo settings, the host's native-build fixes, Ruby's bundle.
 remote_env() {
-  local host=$1 pass="" v
+  local host=$1 name=$2 pass="" v
   for v in CONTRACT_FRONT CONTRACT_STRICT COMMENT_BUDGET_BASE TESTOPTS; do
     [ -n "${!v:-}" ] && pass="$pass $v=$(printf '%q' "${!v}")"
   done
@@ -138,6 +145,6 @@ remote_env() {
     # "No space left on device" even though the espeak-rs-sys build itself is fine. TMPDIR on the
     # real disk (under this worktree's own tmp/, which sync_to's --exclude tmp leaves alone) routes
     # around that without touching /tmp.
-    coop) echo "$common mkdir -p \$HOME/tmp/rcargo/$name/cc-tmp; export TMPDIR=\$HOME/tmp/rcargo/$name/cc-tmp PATH=\$HOME/.local/opt/cmake/bin:\$PATH CMAKE=\$HOME/bin/cmake-serial CMAKE_BUILD_PARALLEL_LEVEL=1 LIBCLANG_PATH=\$HOME/tmp/spikes/voice-s3/clang-venv/lib/python3.14/site-packages/clang/native BINDGEN_EXTRA_CLANG_ARGS=-I/usr/lib/gcc/x86_64-linux-gnu/14/include BUNDLE_PATH=\$HOME/Code/github.com/ericboehs/botsun/.bundle/bundle;" ;;
+    coop) echo "$common mkdir -p \$HOME/tmp/rcargo/\"$name\"/cc-tmp; export TMPDIR=\$HOME/tmp/rcargo/\"$name\"/cc-tmp PATH=\$HOME/.local/opt/cmake/bin:\$PATH CMAKE=\$HOME/bin/cmake-serial CMAKE_BUILD_PARALLEL_LEVEL=1 LIBCLANG_PATH=\$HOME/tmp/spikes/voice-s3/clang-venv/lib/python3.14/site-packages/clang/native BINDGEN_EXTRA_CLANG_ARGS=-I/usr/lib/gcc/x86_64-linux-gnu/14/include BUNDLE_PATH=\$HOME/Code/github.com/ericboehs/botsun/.bundle/bundle;" ;;
   esac
 }
