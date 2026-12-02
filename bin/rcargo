@@ -10,7 +10,11 @@ set -uo pipefail
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/rbuild
 source "$here/remote.sh"
 root=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "rcargo: not in a git worktree" >&2; exit 2; }
-name=$(basename "$root")
+# Suffixed with a hash of the full path, not just basename($root): two worktrees with the same
+# dir name (different parents, or the same worktree synced to both gfew and coop) would otherwise
+# share one tmp/rcargo/$name on the remote host, and one's rsync --delete would rewrite the
+# other's source mid-build.
+name="$(basename "$root")-$(printf %s "$root" | shasum | cut -c1-8)"
 name_ok "$name" || { echo "rcargo: worktree dir name '$name' isn't safe for a remote path" >&2; exit 2; }
 if [ -n "${RCARGO_HOST:-}" ]; then order=("$RCARGO_HOST" local)
 elif [ -n "${CONTRACT_FRONT:-}${CONTRACT_STRICT:-}" ]; then order=(local)
