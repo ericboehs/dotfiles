@@ -30,7 +30,13 @@ run_local() {
   nice -n 10 "$@"
 }
 
-if [ "$1" != bin/test ]; then echo "rtest: local" >&2; run_local "$@"; exit $?; fi
+# Normalized so `./bin/test` or an absolute $root/bin/test also gets the gfew/coop/local treatment
+# below, not just the exact string "bin/test" (RBUILD_REMOTE_ONLY's local-only guard elsewhere in
+# this script existed specifically so bin/test never runs whole on e14 — a relative or absolute
+# spelling of the same command shouldn't quietly dodge it).
+cmd=${1#./}
+[ "$cmd" = "$root/bin/test" ] && cmd=bin/test
+if [ "$cmd" != bin/test ]; then echo "rtest: local" >&2; run_local "$@"; exit $?; fi
 
 if remote_only; then
   # RTEST_HOST=local is ignored here, same as rcargo: lanes may pin gfew or coop, never e14.
