@@ -9,6 +9,7 @@
 #      failed-class rerun, not read as a broken run and bail with exit 75.
 #   5. bin/rtest: an absolute $root/bin/test must still reach the remote host as the relative
 #      "bin/test", not as a local path that doesn't exist there (or resolves to another checkout).
+#   6. a dead-pid stale lock being reaped by two racers must still never give both a slot.
 # None of this touches a real host or the real $LOCKS cache (every test overrides LOCKS to a
 # throwaway tmp dir after sourcing remote.sh, which hardcodes it on source). Tests 4+ that exercise
 # bin/rtest itself also override HOME to a throwaway dir (remote.sh picks $LOCKS from $HOME on
@@ -242,6 +243,56 @@ SH
   fi
 }
 
+# --- 6. a dead-pid stale lock being reaped by racers never hands out two slots -----------------
+# Unlike test_take_slot_race (workers always release cleanly, so lock_stale's pid branch never
+# fires), this seeds a real dead-pid lock up front and has workers occasionally "crash" (exit
+# holding the slot) so new dead-pid locks keep forming for the rest of the run — the only way to
+# keep driving processes through the reap branch instead of a plain mkdir on a never-used dir.
+test_stale_reap() {
+  local work="$tmp/stale_reap" workers=10 duration=4 crash_every=3 deadpid i
+  mkdir -p "$work/locks" "$work/markers"
+  : > "$work/violations"
+  # A guaranteed-dead pid: fork a no-op child and wait for it, so kill -0 fails reliably (not at
+  # the mercy of real pid reuse within the test's short runtime).
+  ( : ) & deadpid=$!
+  wait "$deadpid" 2>/dev/null
+  mkdir -p "$work/locks/coop.1"
+  printf '%s\n' "$deadpid" > "$work/locks/coop.1/pid"
+  cat > "$work/worker.sh" <<SH
+#!/bin/bash
+set -uo pipefail
+source "$here/remote.sh"
+LOCKS="$work/locks"
+end=\$(( \$(date +%s) + $duration ))
+iters=0
+while [ "\$(date +%s)" -lt "\$end" ]; do
+  if take_slot coop; then
+    iters=\$((iters + 1))
+    : > "$work/markers/\$\$"
+    sleep 0.03
+    cnt=\$(find "$work/markers" -type f 2>/dev/null | wc -l | tr -d ' ')
+    [ "\$cnt" -gt 1 ] && echo "pid=\$\$ holders=\$cnt" >> "$work/violations"
+    rm -f "$work/markers/\$\$"
+    if [ \$(( iters % $crash_every )) -eq 0 ]; then exit 0; fi
+    rm -rf "\$HELD"; HELD=
+  fi
+done
+SH
+  chmod +x "$work/worker.sh"
+  for ((i = 0; i < workers; i++)); do "$work/worker.sh" 2>>"$work/stderr" & done
+  wait
+  if [ -s "$work/violations" ]; then
+    fail "stale reap: $(wc -l < "$work/violations" | tr -d ' ') double-holder event(s) reaping a dead-pid lock"
+  else
+    pass "stale reap: $workers racers against a dead-pid lock, zero double-holders"
+  fi
+  if [ -n "$(find "$work/locks" -mindepth 1 -maxdepth 1 \( -name '*.stale.*' -o -name '*.reap' \) 2>/dev/null)" ]; then
+    fail "stale reap: a .stale./.reap scratch dir was left behind"
+  else
+    pass "stale reap: no leftover .stale./.reap scratch dirs"
+  fi
+}
+
 echo "quoting (bin/rcargo, bin/rtest: two shell levels)"
 test_quoting
 echo "0-runs condition (bin/rtest: a normal failure must reach the failed-class rerun)"
@@ -252,6 +303,8 @@ echo "signals (bin/rbuild/remote.sh: Ctrl-C/TERM during a held slot)"
 test_signals
 echo "take_slot race (bin/rbuild/remote.sh: concurrent lock acquisition)"
 test_take_slot_race
+echo "stale reap (bin/rbuild/remote.sh: a dead-pid lock reaped by racers)"
+test_stale_reap
 
 if [ "$fails" -eq 0 ]; then
   echo "all checks passed"

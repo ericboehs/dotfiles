@@ -45,7 +45,13 @@ take_slot() {
   max=$(slots_for "$host")
   while [ "$n" -le "$max" ]; do
     local d="$LOCKS/$host.$n"
-    if [ -d "$d" ] && lock_stale "$d"; then
+    # mkdir "$d.reap" serializes reaping a given slot: only one process at a time can be mid-mv
+    # here. Without it, a second process (C) can judge the same old lock stale, then — after a
+    # first process (A) has already reaped it and recreated $d as its own live lock — do its own
+    # "mv $d $d.stale.C", moving A's brand-new lock out from under it; A's own pid write then
+    # either silently fails or writes into a dir nobody else can see, and C's move-back can land
+    # inside a third process's dir or restore a pid-less dir that later misreads as stale.
+    if [ -d "$d" ] && lock_stale "$d" && mkdir "$d.reap" 2>/dev/null; then
       # Reap by renaming first: rename(2) is atomic, so of two processes racing here, only one's
       # "mv $d ..." can find $d still there to move — the loser's mv fails and it just moves on to
       # mkdir below, never deleting a lock the winner (or a third process) just created. Re-check
@@ -58,13 +64,18 @@ take_slot() {
           mv "$d.stale.$$" "$d" 2>/dev/null || rm -rf "$d.stale.$$"
         fi
       fi
+      rmdir "$d.reap" 2>/dev/null
     fi
     # Bash's for-loop over seq's output is gone; advance n ourselves at the bottom of the loop.
     if mkdir "$d" 2>/dev/null; then
       # Write-then-rename, not a direct `echo $$ > "$d/pid"`: a concurrent take_slot's lock_stale
       # check above must never see a half-written pid file and conclude (wrongly, via kill -0 "")
-      # that our brand-new lock is dead.
-      printf '%s\n' "$$" > "$d/pid.$$" && mv "$d/pid.$$" "$d/pid"
+      # that our brand-new lock is dead. A hard condition, not best-effort, with a re-check of the
+      # written pid: if another process's reap moved this dir away and moved something else back
+      # before our write landed, this lock isn't ours to hold — drop it and keep looking, rather
+      # than return success with HELD pointing at a slot we don't actually own.
+      printf '%s\n' "$$" > "$d/pid.$$" && mv "$d/pid.$$" "$d/pid" && [ "$(cat "$d/pid" 2>/dev/null)" = "$$" ] \
+        || { rm -rf "$d"; n=$((n + 1)); continue; }
       HELD=$d
       # EXIT alone isn't enough: without explicit INT/TERM/HUP handlers, bash runs the EXIT trap
       # after a Ctrl-C/kill and then keeps going (rcargo/rtest's own code after the ssh call reads
