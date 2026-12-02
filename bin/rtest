@@ -97,7 +97,10 @@ fi
 [ -n "$files" ] || [ "$missing" -gt 0 ] || exit 1
 if remote_only; then
   # Test files that shell out to cargo would build the whole workspace on e14: rerun those remotely.
-  cargo_files=$(cd "$root" && grep -l '"cargo"' $files 2>/dev/null | tr '\n' ' ')
+  # Word-boundary, not a literal '"cargo"': that missed 'cargo' (single-quoted), %w[cargo ...],
+  # and system("cargo test") — any test file like that built the workspace on e14 anyway, breaking
+  # the remote-only promise this whole branch exists for.
+  cargo_files=$(cd "$root" && grep -lE '\bcargo\b' $files 2>/dev/null | tr '\n' ' ')
   files=$(printf '%s\n' $files | grep -vxF -f <(printf '%s\n' $cargo_files) || true)
   rc_remote=0
   if [ -n "${cargo_files// /}" ]; then
