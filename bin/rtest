@@ -37,6 +37,10 @@ run_local() {
 cmd=${1#./}
 [ "$cmd" = "$root/bin/test" ] && cmd=bin/test
 if [ "$cmd" != bin/test ]; then echo "rtest: local" >&2; run_local "$@"; exit $?; fi
+# cmd is normalized above, but "$@" itself isn't: an absolute $root/bin/test must reach
+# gfew/coop/local as the relative "bin/test" too, not as this worktree's own local path (which
+# doesn't exist there on coop, and may resolve to an unrelated checkout on gfew).
+set -- bin/test "${@:2}"
 
 if remote_only; then
   # RTEST_HOST=local is ignored here, same as rcargo: lanes may pin gfew or coop, never e14.

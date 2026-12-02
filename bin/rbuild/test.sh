@@ -7,6 +7,8 @@
 #   3. two concurrent take_slot callers must never both hold the same lock dir.
 #   4. bin/rtest: a normal remote test failure (nonzero rc, a real summary) must reach the
 #      failed-class rerun, not read as a broken run and bail with exit 75.
+#   5. bin/rtest: an absolute $root/bin/test must still reach the remote host as the relative
+#      "bin/test", not as a local path that doesn't exist there (or resolves to another checkout).
 # None of this touches a real host or the real $LOCKS cache (every test overrides LOCKS to a
 # throwaway tmp dir after sourcing remote.sh, which hardcodes it on source). Tests 4+ that exercise
 # bin/rtest itself also override HOME to a throwaway dir (remote.sh picks $LOCKS from $HOME on
@@ -135,6 +137,38 @@ test_rtest_normal_failure_reruns() {
   fi
 }
 
+# --- 5. an absolute bin/test is normalized to "bin/test" before it reaches the remote host ------
+test_rtest_absolute_path() {
+  local work="$tmp/rtest_abspath" rtest="$here/../rtest" root abspath rc
+  rtest_fixture "$work"
+  root=$(cd "$work/repo" && git rev-parse --show-toplevel)
+  abspath="$root/bin/test"
+  (
+    cd "$work/repo" || exit 99
+    export HOME="$work/home" PATH="$work/stubs:$PATH"
+    export RTEST_HOST=gfew
+    export SSH_LOG="$work/ssh.log"
+    export REMOTE_RC=0 REMOTE_OUT=$'3 runs, 3 assertions, 0 failures, 0 errors\n'
+    bash "$rtest" "$abspath"
+  ) >"$work/out" 2>"$work/err"
+  rc=$?
+  if [ "$rc" -eq 0 ]; then
+    pass "absolute path: a passing remote run exits 0"
+  else
+    fail "absolute path: exited $rc (err: $(cat "$work/err"))"
+  fi
+  if [ -s "$work/ssh.log" ] && grep -qF "$root" "$work/ssh.log"; then
+    fail "absolute path: the worktree's absolute path reached the remote command: $(cat "$work/ssh.log")"
+  else
+    pass "absolute path: the worktree's absolute path did not reach the remote command"
+  fi
+  if grep -q 'bin/test' "$work/ssh.log" 2>/dev/null; then
+    pass "absolute path: the remote command was sent the relative \"bin/test\""
+  else
+    fail "absolute path: \"bin/test\" never reached the remote command: $(cat "$work/ssh.log" 2>/dev/null)"
+  fi
+}
+
 # --- 2. Ctrl-C / TERM exit 130/143, no fall-through -------------------------------------------
 test_signals() {
   local work="$tmp/signals" sig want rc out
@@ -212,6 +246,8 @@ echo "quoting (bin/rcargo, bin/rtest: two shell levels)"
 test_quoting
 echo "0-runs condition (bin/rtest: a normal failure must reach the failed-class rerun)"
 test_rtest_normal_failure_reruns
+echo "absolute path (bin/rtest: \$root/bin/test must be sent as bin/test)"
+test_rtest_absolute_path
 echo "signals (bin/rbuild/remote.sh: Ctrl-C/TERM during a held slot)"
 test_signals
 echo "take_slot race (bin/rbuild/remote.sh: concurrent lock acquisition)"
