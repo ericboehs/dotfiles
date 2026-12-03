@@ -228,6 +228,7 @@ test_rtest_absolute_path() {
 # --- 2. Ctrl-C / TERM exit 130/143, no fall-through -------------------------------------------
 test_signals() {
   local work="$tmp/signals" sig want rc out
+  command -v timeout >/dev/null || { pass "signals: skipped (no timeout)"; return; }
   mkdir -p "$work/locks"
   cat > "$work/harness.sh" <<SH
 #!/bin/bash

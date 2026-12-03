@@ -14,7 +14,7 @@ root=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "rcargo: not in a gi
 # dir name (different parents, or the same worktree synced to both gfew and coop) would otherwise
 # share one tmp/rcargo/$name on the remote host, and one's rsync --delete would rewrite the
 # other's source mid-build.
-name="$(basename "$root")-$(printf %s "$root" | shasum | cut -c1-8)"
+name="$(basename "$root")-$(printf %s "$root" | { shasum 2>/dev/null || sha1sum; } | cut -c1-8)"
 name_ok "$name" || { echo "rcargo: worktree dir name '$name' isn't safe for a remote path" >&2; exit 2; }
 # Without this, an unrecognized RCARGO_HOST would still take a lock and sync to that literal host
 # name (slots_for's "no such host" case only now refuses to hand out a slot; this fails fast and
