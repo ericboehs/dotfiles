@@ -104,7 +104,7 @@
             "text",
             "image"
           ],
-          "contextWindow": 200000,
+          "contextWindow": 983040,
           "maxTokens": 65536,
           "cost": {
             "input": 0,
