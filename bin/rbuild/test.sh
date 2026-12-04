@@ -355,6 +355,63 @@ SH
   fi
 }
 
+# --- 7. prune_remote deletes stale dirs by age and by free-space floor, keeping current/active -
+test_prune_remote() {
+  local work="$tmp/prune" base="$tmp/prune/home/tmp/rcargo"
+  mkdir -p "$base/current-11111111" "$base/active-22222222" "$base/stale-33333333" "$base/old-44444444" "$work/stubs"
+  # Give stale-33333333 an mtime 5 days ago, old-44444444 an mtime 1 hour ago, active-22222222 now.
+  touch -t "$(date -v-5d +%Y%m%d%H%M 2>/dev/null || date -d '5 days ago' +%Y%m%d%H%M)" "$base/stale-33333333"
+  touch -t "$(date -v-1H +%Y%m%d%H%M 2>/dev/null || date -d '1 hour ago' +%Y%m%d%H%M)" "$base/old-44444444"
+  # Stub ssh runs the remote command locally against $work/home, with a stub df for floor testing.
+  # Use -c (not -lc) on the inner shell so login profiles don't reset PATH ahead of $TEST_DF_DIR.
+  cat > "$work/stubs/ssh" <<'SH'
+#!/bin/bash
+while [ $# -gt 1 ]; do shift; done
+HOME="$TEST_HOME" PATH="$TEST_DF_DIR:$PATH" SHELL="$TEST_SH" /bin/bash -c "$1"
+SH
+  cat > "$work/stubs/shwrap" <<'SH'
+#!/bin/bash
+[ "${1:-}" = "-lc" ] && shift
+exec /bin/bash -c "$@"
+SH
+  chmod +x "$work/stubs/ssh" "$work/stubs/shwrap"
+  # Phase 1: plenty of free space (500 GB) -> only stale (>3d) removed; old (1h), active, current kept.
+  mkdir -p "$work/df_plenty" "$work/df_low"
+  cat > "$work/df_plenty/df" <<'SH'
+#!/bin/bash
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk 1048576000 524288000 524288000 50%% /\n'
+SH
+  chmod +x "$work/df_plenty/df"
+  (
+    source "$here/remote.sh"
+    SSH=("$work/stubs/ssh")
+    TEST_HOME="$work/home" TEST_DF_DIR="$work/df_plenty" TEST_SH="$work/stubs/shwrap" \
+      RBUILD_PRUNE_DAYS=3 RBUILD_MIN_FREE_GB=100 \
+      prune_remote gfew current-11111111
+  )
+  if [ ! -d "$base/stale-33333333" ]; then pass "prune_remote age: >3d dir removed"; else fail "prune_remote age: stale dir still present"; fi
+  if [ -d "$base/old-44444444" ]; then pass "prune_remote age: 1h dir kept when space ok"; else fail "prune_remote age: 1h dir deleted early"; fi
+  if [ -d "$base/active-22222222" ]; then pass "prune_remote age: active dir kept"; else fail "prune_remote age: active dir deleted"; fi
+  if [ -d "$base/current-11111111" ]; then pass "prune_remote age: current dir kept"; else fail "prune_remote age: current dir deleted"; fi
+
+  # Phase 2: low free space (50 GB < 100 GB) -> inactive old (1h) removed; active (<10m) and current kept.
+  cat > "$work/df_low/df" <<'SH'
+#!/bin/bash
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk 1048576000 996147200 52428800 95%% /\n'
+SH
+  chmod +x "$work/df_low/df"
+  (
+    source "$here/remote.sh"
+    SSH=("$work/stubs/ssh")
+    TEST_HOME="$work/home" TEST_DF_DIR="$work/df_low" TEST_SH="$work/stubs/shwrap" \
+      RBUILD_PRUNE_DAYS=3 RBUILD_MIN_FREE_GB=100 \
+      prune_remote gfew current-11111111
+  )
+  if [ ! -d "$base/old-44444444" ]; then pass "prune_remote floor: 1h inactive dir removed under 100 GB"; else fail "prune_remote floor: 1h dir still present"; fi
+  if [ -d "$base/active-22222222" ]; then pass "prune_remote floor: <10m active dir protected"; else fail "prune_remote floor: active dir deleted"; fi
+  if [ -d "$base/current-11111111" ]; then pass "prune_remote floor: current dir protected"; else fail "prune_remote floor: current dir deleted"; fi
+}
+
 echo "quoting (bin/rcargo, bin/rtest: two shell levels)"
 test_quoting
 echo "0-runs condition (bin/rtest: a normal failure must reach the failed-class rerun)"
@@ -369,6 +426,8 @@ echo "take_slot race (bin/rbuild/remote.sh: concurrent lock acquisition)"
 test_take_slot_race
 echo "stale reap (bin/rbuild/remote.sh: a dead-pid lock reaped by racers)"
 test_stale_reap
+echo "prune_remote (bin/rbuild/remote.sh: age + free-space floor)"
+test_prune_remote
 
 if [ "$fails" -eq 0 ]; then
   echo "all checks passed (${sh_under_test}: $("$sh_under_test" -c 'echo "$BASH_VERSION"'))"

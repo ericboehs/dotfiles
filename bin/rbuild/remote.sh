@@ -167,6 +167,77 @@ sync_to() {
     --exclude .bundle "$root/" "$host:tmp/rcargo/$name/"
 }
 
+# prune_remote HOST CURRENT_NAME: best-effort cleanup of stale remote ~/tmp/rcargo/* build dirs
+# (each worktree accumulates ~8-15 GB of rust/target/). Never deletes CURRENT_NAME or any dir
+# modified within the last 10 minutes (in-flight builds on another slot). Deletes dirs older than
+# RBUILD_PRUNE_DAYS (default 3), and if remote free space is below RBUILD_MIN_FREE_GB (default
+# 100), deletes oldest inactive dirs until free space is at or above that floor.
+prune_remote() {
+  local host=$1 keep=$2 days=${RBUILD_PRUNE_DAYS:-3} min_gb=${RBUILD_MIN_FREE_GB:-100}
+  name_ok "$keep" || return 0
+  case $days in ''|*[!0-9]*) days=3 ;; esac
+  case $min_gb in ''|*[!0-9]*) min_gb=100 ;; esac
+  [ "$days" -eq 0 ] && [ "$min_gb" -eq 0 ] && return 0
+  local script body
+  # read -r -d '' (not $(cat <<'EOF')) avoids bash 3.2's parser bug on `case ...)` inside $(...).
+  IFS= read -r -d '' body <<'EOF' || true
+set -u
+base="$HOME/tmp/rcargo"
+[ -d "$base" ] || exit 0
+active_sec=600
+now=$(date +%s)
+mtime_of() {
+  if [ "$(uname)" = Darwin ]; then
+    stat -f %m "$1" 2>/dev/null
+  else
+    stat -c %Y "$1" 2>/dev/null
+  fi
+}
+free_gb() {
+  df -Pk "$base" 2>/dev/null | awk 'NR==2{printf "%d\n", int($4 / 1048576)}'
+}
+touch "$base/$keep" 2>/dev/null || true
+if [ "$days" -gt 0 ]; then
+  cutoff=$(( now - days * 86400 ))
+  for d in "$base"/*; do
+    [ -d "$d" ] || continue
+    b=$(basename "$d")
+    [ "$b" = "$keep" ] && continue
+    mt=$(mtime_of "$d")
+    [ -n "$mt" ] || continue
+    [ "$mt" -lt "$cutoff" ] && rm -rf "$d"
+  done
+fi
+if [ "$min_gb" -gt 0 ]; then
+  avail=$(free_gb)
+  if [ -n "$avail" ] && [ "$avail" -lt "$min_gb" ]; then
+    entries=$(
+      for d in "$base"/*; do
+        [ -d "$d" ] || continue
+        b=$(basename "$d")
+        [ "$b" = "$keep" ] && continue
+        mt=$(mtime_of "$d")
+        [ -n "$mt" ] || continue
+        [ $(( now - mt )) -ge "$active_sec" ] && printf '%s %s\n' "$mt" "$b"
+      done | sort -n
+    )
+    printf '%s\n' "$entries" | while read -r _mt b; do
+      [ -n "$b" ] || continue
+      avail=$(free_gb)
+      [ -n "$avail" ] && [ "$avail" -ge "$min_gb" ] && break
+      rm -rf "$base/$b"
+    done
+  fi
+fi
+EOF
+  script="keep='$keep'
+days=$days
+min_gb=$min_gb
+$body"
+  # Best-effort: never fail a build if pruning hits a transient error.
+  "${SSH[@]}" "$host" "\$SHELL $(quote_lc "$script")" >/dev/null 2>&1 || true
+}
+
 # The env a remote command starts with: lane cargo settings, the host's native-build fixes, Ruby's bundle.
 remote_env() {
   local host=$1 name=$2 pass="" v

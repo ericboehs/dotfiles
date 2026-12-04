@@ -45,6 +45,7 @@ if [ "$host" = local ]; then
   nice -n 10 heavy cargo "$@"; exit $?
 fi
 sync_to "$host" "$root" "$name" || { echo "rcargo: sync to $host failed" >&2; exit 3; }
+prune_remote "$host" "$name"
 out=$(mktemp)
 # remote_env's exports go inside the -lc script, not before $SHELL is invoked: $SHELL -lc is a
 # login shell (-l), which re-reads the remote's profile and can reset PATH/TMPDIR/CMAKE — setting
