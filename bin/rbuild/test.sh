@@ -227,8 +227,14 @@ test_rtest_absolute_path() {
 
 # --- 2. Ctrl-C / TERM exit 130/143, no fall-through -------------------------------------------
 test_signals() {
-  local work="$tmp/signals" sig want rc out
-  command -v timeout >/dev/null || { pass "signals: skipped (no timeout)"; return; }
+  local work="$tmp/signals" sig want rc out t
+  # pass printed "ok" for a skip too, so a Mac without coreutils (no timeout) looked green even
+  # though this test never ran: a skip must print skip, not ok. gtimeout (Homebrew coreutils) is
+  # tried too before giving up.
+  t=$(command -v timeout || command -v gtimeout) || { printf '  skip - signals (no timeout)\n'; return; }
+  # BusyBox timeout (Alpine) has no --preserve-status: the signal would be reported as a timeout
+  # failure rather than the real exit code, so skip there too instead of asserting the wrong thing.
+  "$t" --help 2>&1 | grep -q preserve-status || { printf '  skip - signals (no --preserve-status)\n'; return; }
   mkdir -p "$work/locks"
   cat > "$work/harness.sh" <<SH
 #!/bin/bash
@@ -245,7 +251,7 @@ SH
   for sig in INT TERM; do
     want=$([ "$sig" = INT ] && echo 130 || echo 143)
     out="$work/out.$sig"
-    timeout --preserve-status --signal="$sig" 1 "$work/harness.sh" >"$out" 2>&1
+    "$t" --preserve-status --signal="$sig" 1 "$work/harness.sh" >"$out" 2>&1
     rc=$?
     if [ "$rc" = "$want" ]; then pass "signal $sig: exited $rc"; else fail "signal $sig: exited $rc, want $want"; fi
     if grep -q 'FELL THROUGH' "$out"; then fail "signal $sig: fell through to the code after the interrupted run"; else pass "signal $sig: did not fall through"; fi
