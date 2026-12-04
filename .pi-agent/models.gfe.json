@@ -94,6 +94,43 @@
               }
             }
           }
+        },
+        {
+          "id": "gemini-4-neon",
+          "name": "Gemini 4 Neon",
+          "api": "openai-completions",
+          "reasoning": true,
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 200000,
+          "maxTokens": 65536,
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "headers": {
+            "User-Agent": "copilot/1.0.80 (client/github/cli darwin v24.18.1) term/tmux",
+            "Copilot-Integration-Id": "copilot-developer-cli"
+          },
+          "compat": {
+            "supportsStrictMode": true,
+            "supportsStore": false,
+            "supportsDeveloperRole": false,
+            "supportsReasoningEffort": true
+          },
+          "thinkingLevelMap": {
+            "off": null,
+            "minimal": null,
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": null
+          }
         }
       ],
       "modelOverrides": {

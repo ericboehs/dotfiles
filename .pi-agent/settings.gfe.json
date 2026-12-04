@@ -19,7 +19,8 @@
   },
   "enabledModels": [
     "github-copilot/claude-opus-5.5",
-    "github-copilot/claude-sonnet-5.5"
+    "github-copilot/claude-sonnet-5.5",
+    "github-copilot/gemini-4-neon"
   ],
   "compaction": {
     "modelOverrides": {
