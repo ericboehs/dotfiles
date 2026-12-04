@@ -63,6 +63,9 @@
   },
   "enabledModels": [
     "github-copilot/claude-opus-5.5",
+    "github-copilot/gemini-4-carbon",
+    "github-copilot/gemini-4-hydrogen",
+    "github-copilot/gemini-4-neon",
     "anthropic/claude-opus-5-5",
     "anthropic/claude-fable-5-2",
     "xai/grok-4.7",

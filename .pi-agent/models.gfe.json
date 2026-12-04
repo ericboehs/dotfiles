@@ -147,6 +147,30 @@
             "User-Agent": "copilot/1.0.80 (client/github/cli darwin v24.18.1) term/tmux",
             "Copilot-Integration-Id": "copilot-developer-cli"
           }
+        },
+        "gemini-4-hydrogen": {
+          "contextWindow": 983040,
+          "maxTokens": 65536,
+          "headers": {
+            "User-Agent": "copilot/1.0.80 (client/github/cli darwin v24.18.1) term/tmux",
+            "Copilot-Integration-Id": "copilot-developer-cli"
+          }
+        },
+        "gemini-4-argon": {
+          "contextWindow": 983040,
+          "maxTokens": 65536,
+          "headers": {
+            "User-Agent": "copilot/1.0.80 (client/github/cli darwin v24.18.1) term/tmux",
+            "Copilot-Integration-Id": "copilot-developer-cli"
+          }
+        },
+        "gemini-4-carbon": {
+          "contextWindow": 936000,
+          "maxTokens": 64000,
+          "headers": {
+            "User-Agent": "copilot/1.0.80 (client/github/cli darwin v24.18.1) term/tmux",
+            "Copilot-Integration-Id": "copilot-developer-cli"
+          }
         }
       }
     }

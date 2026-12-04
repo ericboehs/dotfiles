@@ -99,7 +99,9 @@
         "requiresReasoningContentOnAssistantMessages": true,
         "thinkingFormat": "chat-template",
         "chatTemplateKwargs": {
-          "thinking": { "$var": "thinking.enabled" }
+          "thinking": {
+            "$var": "thinking.enabled"
+          }
         }
       },
       "models": [
@@ -115,7 +117,10 @@
             "xhigh": null,
             "max": null
           },
-          "input": ["text", "image"],
+          "input": [
+            "text",
+            "image"
+          ],
           "contextWindow": 1000000,
           "maxTokens": 384000,
           "cost": {
@@ -412,6 +417,43 @@
               }
             }
           }
+        },
+        {
+          "id": "gemini-4-neon",
+          "name": "Gemini 4 Neon",
+          "api": "openai-completions",
+          "reasoning": true,
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 983040,
+          "maxTokens": 65536,
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "headers": {
+            "User-Agent": "copilot/1.0.80 (client/github/cli darwin v24.18.1) term/tmux",
+            "Copilot-Integration-Id": "copilot-developer-cli"
+          },
+          "compat": {
+            "supportsStrictMode": true,
+            "supportsStore": false,
+            "supportsDeveloperRole": false,
+            "supportsReasoningEffort": true
+          },
+          "thinkingLevelMap": {
+            "off": null,
+            "minimal": null,
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": null
+          }
         }
       ],
       "modelOverrides": {
@@ -431,6 +473,30 @@
         },
         "gemini-3.5-flash": {
           "contextWindow": 936000,
+          "headers": {
+            "User-Agent": "copilot/1.0.80 (client/github/cli darwin v24.18.1) term/tmux",
+            "Copilot-Integration-Id": "copilot-developer-cli"
+          }
+        },
+        "gemini-4-argon": {
+          "contextWindow": 983040,
+          "maxTokens": 65536,
+          "headers": {
+            "User-Agent": "copilot/1.0.80 (client/github/cli darwin v24.18.1) term/tmux",
+            "Copilot-Integration-Id": "copilot-developer-cli"
+          }
+        },
+        "gemini-4-carbon": {
+          "contextWindow": 936000,
+          "maxTokens": 64000,
+          "headers": {
+            "User-Agent": "copilot/1.0.80 (client/github/cli darwin v24.18.1) term/tmux",
+            "Copilot-Integration-Id": "copilot-developer-cli"
+          }
+        },
+        "gemini-4-hydrogen": {
+          "contextWindow": 983040,
+          "maxTokens": 65536,
           "headers": {
             "User-Agent": "copilot/1.0.80 (client/github/cli darwin v24.18.1) term/tmux",
             "Copilot-Integration-Id": "copilot-developer-cli"
@@ -1089,7 +1155,9 @@
         }
       ],
       "modelOverrides": {
-        "gpt-daybreak-blue-latest": { "contextWindow": 246384 }
+        "gpt-daybreak-blue-latest": {
+          "contextWindow": 246384
+        }
       }
     },
     "opencode": {
@@ -1099,10 +1167,18 @@
           "name": "Union Alpha Free",
           "api": "anthropic-messages",
           "reasoning": true,
-          "input": ["text", "image"],
+          "input": [
+            "text",
+            "image"
+          ],
           "contextWindow": 262144,
           "maxTokens": 131072,
-          "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          }
         },
         {
           "id": "space-bunny-free",
@@ -1110,10 +1186,18 @@
           "api": "openai-completions",
           "baseUrl": "https://opencode.ai/zen/v1",
           "reasoning": true,
-          "input": ["text", "image"],
+          "input": [
+            "text",
+            "image"
+          ],
           "contextWindow": 1000000,
           "maxTokens": 524288,
-          "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
           "compat": {
             "supportsStore": false,
             "supportsDeveloperRole": false,
@@ -1149,10 +1233,18 @@
           "name": "Union Alpha Free",
           "api": "anthropic-messages",
           "reasoning": true,
-          "input": ["text", "image"],
+          "input": [
+            "text",
+            "image"
+          ],
           "contextWindow": 262144,
           "maxTokens": 131072,
-          "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          }
         },
         {
           "id": "cat-jam-free",
@@ -1160,10 +1252,17 @@
           "api": "openai-completions",
           "baseUrl": "https://opencode.ai/zen/go/v1",
           "reasoning": true,
-          "input": ["text"],
+          "input": [
+            "text"
+          ],
           "contextWindow": 262144,
           "maxTokens": 131072,
-          "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
           "compat": {
             "supportsStore": false,
             "supportsDeveloperRole": false,
@@ -1186,10 +1285,18 @@
           "api": "openai-completions",
           "baseUrl": "https://opencode.ai/inference/go/v1",
           "reasoning": true,
-          "input": ["text", "image"],
+          "input": [
+            "text",
+            "image"
+          ],
           "contextWindow": 1048576,
           "maxTokens": 131072,
-          "cost": { "input": 2, "output": 10, "cacheRead": 0.2, "cacheWrite": 0 },
+          "cost": {
+            "input": 2,
+            "output": 10,
+            "cacheRead": 0.2,
+            "cacheWrite": 0
+          },
           "compat": {
             "supportsStore": false,
             "supportsDeveloperRole": false,
@@ -1210,26 +1317,50 @@
         }
       ],
       "modelOverrides": {
-        "muse-spark-1.3-contributor": { "contextWindow": 266384 },
-        "deepseek-v4.1-flash": { "contextWindow": 266384 },
-        "union-alpha": { "contextWindow": 256000 }
+        "muse-spark-1.3-contributor": {
+          "contextWindow": 266384
+        },
+        "deepseek-v4.1-flash": {
+          "contextWindow": 266384
+        },
+        "union-alpha": {
+          "contextWindow": 256000
+        }
       }
     },
     "claude-bridge": {
       "modelOverrides": {
-        "claude-fable-5":   { "contextWindow": 256000 },
-        "claude-opus-5":    { "contextWindow": 256000 },
-        "claude-opus-4-8":  { "contextWindow": 256000 },
-        "claude-opus-4-7":  { "contextWindow": 256000 },
-        "claude-opus-4-6":  { "contextWindow": 256000 },
-        "claude-sonnet-5":  { "contextWindow": 256000 },
-        "claude-sonnet-4-6": { "contextWindow": 256000 },
-        "claude-haiku-4-5": { "contextWindow": 256000 }
+        "claude-fable-5": {
+          "contextWindow": 256000
+        },
+        "claude-opus-5": {
+          "contextWindow": 256000
+        },
+        "claude-opus-4-8": {
+          "contextWindow": 256000
+        },
+        "claude-opus-4-7": {
+          "contextWindow": 256000
+        },
+        "claude-opus-4-6": {
+          "contextWindow": 256000
+        },
+        "claude-sonnet-5": {
+          "contextWindow": 256000
+        },
+        "claude-sonnet-4-6": {
+          "contextWindow": 256000
+        },
+        "claude-haiku-4-5": {
+          "contextWindow": 256000
+        }
       }
     },
     "xai": {
       "modelOverrides": {
-        "grok-4.7": { "contextWindow": 196384 }
+        "grok-4.7": {
+          "contextWindow": 196384
+        }
       }
     }
   }
