@@ -19,7 +19,11 @@ root=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "rtest: not in a git
 # dir name (different parents, or the same worktree synced to both gfew and coop) would otherwise
 # share one tmp/rcargo/$name on the remote host, and one's rsync --delete would rewrite the
 # other's source mid-build.
-name="$(basename "$root")-$(printf %s "$root" | { shasum 2>/dev/null || sha1sum; } | cut -c1-8)"
+# Chosen by presence, not exit status: if shasum exists but fails partway (e.g. Perl's Digest::SHA
+# missing on a minimal Linux), sha1sum would hash whatever's left of stdin — often nothing — and
+# every worktree with the same basename would collide on the same suffix.
+if command -v shasum >/dev/null; then h=shasum; else h=sha1sum; fi
+name="$(basename "$root")-$(printf %s "$root" | $h | cut -c1-8)"
 name_ok "$name" || { echo "rtest: worktree dir name '$name' isn't safe for a remote path" >&2; exit 2; }
 [ $# -gt 0 ] || { sed -n '2,9p' "$0"; exit 2; }
 
@@ -107,6 +111,9 @@ files=() missing=0
 while IFS= read -r c; do
   [ -n "$c" ] || continue
   f=$(cd "$root" && grep -rlE "^\s*class ${c}\b" test --include='*.rb' | head -1)
+  # A class declared inside its namespace (module Foo; class BarTest) doesn't match the full
+  # Foo::BarTest name above: retry with just the last segment before giving up on it.
+  [ -n "$f" ] || f=$(cd "$root" && grep -rlE "^\s*class ${c##*::}\b" test --include='*.rb' | head -1)
   if [ -n "$f" ]; then files+=("$f"); else missing=$((missing + 1)); fi
 done <<< "$classes"
 # An array throughout from here on, not a newline/space-joined string: a test file path with a
