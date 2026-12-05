@@ -23,7 +23,15 @@ root=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "rtest: not in a git
 # missing on a minimal Linux), sha1sum would hash whatever's left of stdin — often nothing — and
 # every worktree with the same basename would collide on the same suffix.
 if command -v shasum >/dev/null; then h=shasum; else h=sha1sum; fi
-name="$(basename "$root")-$(printf %s "$root" | $h | cut -c1-8)"
+hash=$(printf %s "$root" | $h | cut -c1-8)
+# $h producing anything other than 8 hex chars (truncated output, a locale-mangled charset, a
+# partial write if it crashed mid-digest) would silently drop the uniqueness this suffix exists
+# for -- two different worktrees could then collide on the same remote tmp/rcargo/$name.
+case $hash in
+  [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+  *) echo "rtest: $h produced an unexpected hash '$hash' for '$root'" >&2; exit 2 ;;
+esac
+name="$(basename "$root")-$hash"
 name_ok "$name" || { echo "rtest: worktree dir name '$name' isn't safe for a remote path" >&2; exit 2; }
 [ $# -gt 0 ] || { sed -n '2,9p' "$0"; exit 2; }
 
