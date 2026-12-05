@@ -164,19 +164,31 @@ sync_to() {
   name_ok "$name" || { echo "rbuild: refusing to sync: worktree dir name '$name' isn't safe for a remote path" >&2; return 1; }
   "${SSH[@]}" "$host" "mkdir -p \"tmp/rcargo/$name\"" || return 1
   rsync -e "${SSH[*]}" -a --delete --exclude target --exclude .git --exclude tmp --exclude node_modules --exclude ios/build \
-    --exclude .bundle "$root/" "$host:tmp/rcargo/$name/"
+    --exclude .bundle "$root/" "$host:tmp/rcargo/$name/" || return 1
+  # rsync -a preserves the *source's* mtimes: a worktree with no local changes since the last sync
+  # leaves this dir's own mtime (and every unchanged file under it) exactly where it was, so a
+  # concurrent prune_remote on another slot (keyed off mtime) would otherwise see it as idle even
+  # mid-build. Touching a marker with the real, current time on every sync gives prune_remote an
+  # honest "last synced" signal independent of whether rsync thought anything changed.
+  "${SSH[@]}" "$host" "touch \"tmp/rcargo/$name/.rbuild-active\" 2>/dev/null" || true
 }
 
 # prune_remote HOST CURRENT_NAME: best-effort cleanup of stale remote ~/tmp/rcargo/* build dirs
 # (each worktree accumulates ~8-15 GB of rust/target/). Never deletes CURRENT_NAME or any dir
-# modified within the last 10 minutes (in-flight builds on another slot). Deletes dirs older than
-# RBUILD_PRUNE_DAYS (default 3), and if remote free space is below RBUILD_MIN_FREE_GB (default
-# 100), deletes oldest inactive dirs until free space is at or above that floor.
+# modified (itself, or anything up to 3 levels inside it) within the last 10 minutes (in-flight
+# builds on another slot). Deletes dirs older than RBUILD_PRUNE_DAYS (default 3), and if remote
+# free space is below RBUILD_MIN_FREE_GB (default 100), deletes oldest inactive dirs until free
+# space is at or above that floor.
 prune_remote() {
   local host=$1 keep=$2 days=${RBUILD_PRUNE_DAYS:-3} min_gb=${RBUILD_MIN_FREE_GB:-100}
   name_ok "$keep" || return 0
   case $days in ''|*[!0-9]*) days=3 ;; esac
   case $min_gb in ''|*[!0-9]*) min_gb=100 ;; esac
+  # Strip leading zeros (10#... forces base-10): "08"/"09" are all-digit, so the case guards above
+  # let them through, but bash/dash arithmetic below (`$(( days * 86400 ))`) treats a leading 0 as
+  # an octal prefix and 8/9 aren't valid octal digits -- "value too great for base" aborts pruning.
+  days=$((10#$days))
+  min_gb=$((10#$min_gb))
   [ "$days" -eq 0 ] && [ "$min_gb" -eq 0 ] && return 0
   local script body
   # read -r -d '' (not $(cat <<'EOF')) avoids bash 3.2's parser bug on `case ...)` inside $(...).
@@ -184,7 +196,7 @@ prune_remote() {
 set -u
 base="$HOME/tmp/rcargo"
 [ -d "$base" ] || exit 0
-active_sec=600
+active_min=10
 now=$(date +%s)
 mtime_of() {
   if [ "$(uname)" = Darwin ]; then
@@ -196,13 +208,34 @@ mtime_of() {
 free_gb() {
   df -Pk "$base" 2>/dev/null | awk 'NR==2{printf "%d\n", int($4 / 1048576)}'
 }
-touch "$base/$keep" 2>/dev/null || true
+# entry_ok B: mirrors rbuild/remote.sh's own name_ok -- B must be a single, safe path component
+# before this script ever builds "$base/$B" and rm -rf's it. '', '.', '..' and a slash would
+# otherwise let a crafted/garbled basename escape $base or land on something unintended.
+entry_ok() {
+  case $1 in
+    '' | . | ..) return 1 ;;
+    */*) return 1 ;;
+    *[!A-Za-z0-9._-]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+# active DIR: true if DIR itself, or anything up to 3 levels inside it, changed in the last
+# active_min minutes. A long-running cold build never touches DIR's own mtime again after the
+# sync that created it (cargo/ruby write only inside rust/target/, .bundle/, etc.), so checking
+# DIR alone would call an hours-long in-flight build "idle" the moment its sync marker ages past
+# active_min; checking 3 levels down catches that ongoing write activity instead.
+active() {
+  [ -n "$(find "$1" -maxdepth 3 -mmin "-$active_min" -print -quit 2>/dev/null)" ]
+}
+touch "$base/$keep/.rbuild-active" 2>/dev/null || true
 if [ "$days" -gt 0 ]; then
   cutoff=$(( now - days * 86400 ))
-  for d in "$base"/*; do
-    [ -d "$d" ] || continue
+  find "$base" -mindepth 1 -maxdepth 1 -type d | while IFS= read -r d; do
     b=$(basename "$d")
+    entry_ok "$b" || continue
     [ "$b" = "$keep" ] && continue
+    [ -L "$d" ] && continue
+    active "$d" && continue
     mt=$(mtime_of "$d")
     [ -n "$mt" ] || continue
     [ "$mt" -lt "$cutoff" ] && rm -rf "$d"
@@ -212,20 +245,25 @@ if [ "$min_gb" -gt 0 ]; then
   avail=$(free_gb)
   if [ -n "$avail" ] && [ "$avail" -lt "$min_gb" ]; then
     entries=$(
-      for d in "$base"/*; do
-        [ -d "$d" ] || continue
+      find "$base" -mindepth 1 -maxdepth 1 -type d | while IFS= read -r d; do
         b=$(basename "$d")
+        entry_ok "$b" || continue
         [ "$b" = "$keep" ] && continue
+        [ -L "$d" ] && continue
+        active "$d" && continue
         mt=$(mtime_of "$d")
         [ -n "$mt" ] || continue
-        [ $(( now - mt )) -ge "$active_sec" ] && printf '%s %s\n' "$mt" "$b"
+        printf '%s %s\n' "$mt" "$b"
       done | sort -n
     )
     printf '%s\n' "$entries" | while read -r _mt b; do
       [ -n "$b" ] || continue
+      entry_ok "$b" || continue
       avail=$(free_gb)
       [ -n "$avail" ] && [ "$avail" -ge "$min_gb" ] && break
-      rm -rf "$base/$b"
+      d="$base/$b"
+      [ -L "$d" ] && continue
+      rm -rf "$d"
     done
   fi
 fi
@@ -234,8 +272,12 @@ EOF
 days=$days
 min_gb=$min_gb
 $body"
+  # /bin/sh -c, not "\$SHELL -lc": pruning only needs stat/find/df/rm, all on any default PATH, and
+  # a fixed POSIX interpreter sidesteps the remote login shell's own globbing quirks entirely (a
+  # zsh login shell raises NOMATCH on an unexpanded glob instead of leaving it literal; this script
+  # uses `find`, not a bare `for d in "$base"/*`, specifically so that never comes up either way).
   # Best-effort: never fail a build if pruning hits a transient error.
-  "${SSH[@]}" "$host" "\$SHELL $(quote_lc "$script")" >/dev/null 2>&1 || true
+  "${SSH[@]}" "$host" "/bin/sh -c $(printf '%q' "$script")" >/dev/null 2>&1 || true
 }
 
 # The env a remote command starts with: lane cargo settings, the host's native-build fixes, Ruby's bundle.

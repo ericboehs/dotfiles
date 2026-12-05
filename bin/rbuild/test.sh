@@ -384,6 +384,7 @@ SH
   chmod +x "$work/df_plenty/df"
   (
     source "$here/remote.sh"
+    # shellcheck disable=SC2034 # read via remote.sh's "${SSH[@]}" after sourcing, not by name here
     SSH=("$work/stubs/ssh")
     TEST_HOME="$work/home" TEST_DF_DIR="$work/df_plenty" TEST_SH="$work/stubs/shwrap" \
       RBUILD_PRUNE_DAYS=3 RBUILD_MIN_FREE_GB=100 \
@@ -402,6 +403,7 @@ SH
   chmod +x "$work/df_low/df"
   (
     source "$here/remote.sh"
+    # shellcheck disable=SC2034 # read via remote.sh's "${SSH[@]}" after sourcing, not by name here
     SSH=("$work/stubs/ssh")
     TEST_HOME="$work/home" TEST_DF_DIR="$work/df_low" TEST_SH="$work/stubs/shwrap" \
       RBUILD_PRUNE_DAYS=3 RBUILD_MIN_FREE_GB=100 \
@@ -410,6 +412,100 @@ SH
   if [ ! -d "$base/old-44444444" ]; then pass "prune_remote floor: 1h inactive dir removed under 100 GB"; else fail "prune_remote floor: 1h dir still present"; fi
   if [ -d "$base/active-22222222" ]; then pass "prune_remote floor: <10m active dir protected"; else fail "prune_remote floor: active dir deleted"; fi
   if [ -d "$base/current-11111111" ]; then pass "prune_remote floor: current dir protected"; else fail "prune_remote floor: current dir deleted"; fi
+}
+
+# --- 8. prune_remote: RBUILD_PRUNE_DAYS=0/RBUILD_MIN_FREE_GB=0 no-op, oldest-first deletion that
+#        stops once space recovers, leading-zero days, and symlinks are never touched -----------
+test_prune_remote_edge_cases() {
+  local work="$tmp/prune2" base="$tmp/prune2/home/tmp/rcargo" symlink_target="$tmp/prune2/elsewhere"
+  mkdir -p "$base" "$work/stubs" "$symlink_target"
+  : > "$symlink_target/keepme"
+
+  cat > "$work/stubs/ssh_boom" <<'SH'
+#!/bin/bash
+# A prune_remote that correctly no-ops for DAYS=0/MIN_FREE_GB=0 must never even invoke ssh.
+echo BOOM >> "$BOOM_LOG"
+exit 1
+SH
+  chmod +x "$work/stubs/ssh_boom"
+
+  # --- 8a. RBUILD_PRUNE_DAYS=0 and RBUILD_MIN_FREE_GB=0: no-op, no ssh call at all -------------
+  mkdir -p "$base/ancient-99999999"
+  touch -t "$(date -v-30d +%Y%m%d%H%M 2>/dev/null || date -d '30 days ago' +%Y%m%d%H%M)" "$base/ancient-99999999"
+  BOOM_LOG="$work/boom.log"; : > "$BOOM_LOG"
+  (
+    source "$here/remote.sh"
+    # shellcheck disable=SC2034 # read via remote.sh's "${SSH[@]}" after sourcing, not by name here
+    SSH=("$work/stubs/ssh_boom")
+    BOOM_LOG="$BOOM_LOG" RBUILD_PRUNE_DAYS=0 RBUILD_MIN_FREE_GB=0 prune_remote gfew current-00000000
+  )
+  if [ -d "$base/ancient-99999999" ]; then pass "prune_remote DAYS=0/MIN_FREE_GB=0: dir untouched"; else fail "prune_remote DAYS=0/MIN_FREE_GB=0: dir was deleted"; fi
+  if [ ! -s "$BOOM_LOG" ]; then pass "prune_remote DAYS=0/MIN_FREE_GB=0: never called ssh"; else fail "prune_remote DAYS=0/MIN_FREE_GB=0: called ssh anyway"; fi
+  rm -rf "$base/ancient-99999999"
+
+  # --- 8b. leading-zero RBUILD_PRUNE_DAYS ("08") must not blow up bash/dash's octal arithmetic ---
+  cat > "$work/stubs/ssh" <<'SH'
+#!/bin/bash
+while [ $# -gt 1 ]; do shift; done
+HOME="$TEST_HOME" /bin/bash -c "$1"
+SH
+  chmod +x "$work/stubs/ssh"
+  mkdir -p "$base/octal-aaaaaaaa"
+  touch -t "$(date -v-9d +%Y%m%d%H%M 2>/dev/null || date -d '9 days ago' +%Y%m%d%H%M)" "$base/octal-aaaaaaaa"
+  err="$work/octal.err"
+  (
+    source "$here/remote.sh"
+    # shellcheck disable=SC2034 # read via remote.sh's "${SSH[@]}" after sourcing, not by name here
+    SSH=("$work/stubs/ssh")
+    TEST_HOME="$work/home" RBUILD_PRUNE_DAYS=08 RBUILD_MIN_FREE_GB=0 prune_remote gfew current-00000000
+  ) 2>"$err"
+  if [ ! -d "$base/octal-aaaaaaaa" ]; then pass "prune_remote leading-zero days: >8d dir still removed"; else fail "prune_remote leading-zero days: dir not removed"; fi
+  if ! grep -qi 'value too great for base\|arithmetic syntax error' "$err"; then
+    pass "prune_remote leading-zero days: no octal arithmetic error"
+  else
+    fail "prune_remote leading-zero days: octal arithmetic error in stderr: $(cat "$err")"
+  fi
+
+  # --- 8c. oldest-first deletion, stopping once free space recovers; a symlink is never touched -
+  rm -rf "$base"; mkdir -p "$base"
+  mkdir -p "$base/current-00000000" "$base/oldest-11111111" "$base/older-22222222" "$base/newest-33333333"
+  ln -s "$symlink_target" "$base/linked-44444444"
+  touch -t "$(date -v-5d +%Y%m%d%H%M 2>/dev/null || date -d '5 days ago' +%Y%m%d%H%M)" "$base/oldest-11111111"
+  touch -t "$(date -v-4d +%Y%m%d%H%M 2>/dev/null || date -d '4 days ago' +%Y%m%d%H%M)" "$base/older-22222222"
+  touch -t "$(date -v-3d +%Y%m%d%H%M 2>/dev/null || date -d '3 days ago' +%Y%m%d%H%M)" "$base/newest-33333333"
+  touch -h -t "$(date -v-30d +%Y%m%d%H%M 2>/dev/null || date -d '30 days ago' +%Y%m%d%H%M)" "$base/linked-44444444" 2>/dev/null || true
+  mkdir -p "$work/df_dyn"
+  cat > "$work/df_dyn/df" <<SH
+#!/bin/bash
+base="\$HOME/tmp/rcargo"
+extra=\$(find "\$base" -mindepth 1 -maxdepth 1 -type d ! -name 'current-*' 2>/dev/null | wc -l | tr -d ' ')
+avail_gb=\$(( 40 + (3 - extra) * 30 ))
+avail_kb=\$(( avail_gb * 1048576 ))
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk 1048576000 0 %d 50%%%% /\n' "\$avail_kb"
+SH
+  chmod +x "$work/df_dyn/df"
+  cat > "$work/stubs/ssh_dyn" <<'SH'
+#!/bin/bash
+while [ $# -gt 1 ]; do shift; done
+HOME="$TEST_HOME" PATH="$TEST_DF_DIR:$PATH" /bin/bash -c "$1"
+SH
+  chmod +x "$work/stubs/ssh_dyn"
+  (
+    source "$here/remote.sh"
+    # shellcheck disable=SC2034 # read via remote.sh's "${SSH[@]}" after sourcing, not by name here
+    SSH=("$work/stubs/ssh_dyn")
+    TEST_HOME="$work/home" TEST_DF_DIR="$work/df_dyn" \
+      RBUILD_PRUNE_DAYS=0 RBUILD_MIN_FREE_GB=100 \
+      prune_remote gfew current-00000000
+  )
+  if [ ! -d "$base/oldest-11111111" ]; then pass "prune_remote oldest-first: oldest dir removed first"; else fail "prune_remote oldest-first: oldest dir still present"; fi
+  if [ ! -d "$base/older-22222222" ]; then pass "prune_remote oldest-first: older dir removed second"; else fail "prune_remote oldest-first: older dir still present"; fi
+  if [ -d "$base/newest-33333333" ]; then pass "prune_remote oldest-first: stopped once free space recovered (newest kept)"; else fail "prune_remote oldest-first: newest dir deleted even though space had recovered"; fi
+  if [ -L "$base/linked-44444444" ] && [ -d "$symlink_target" ] && [ -f "$symlink_target/keepme" ]; then
+    pass "prune_remote symlink safety: symlink entry and its target survive"
+  else
+    fail "prune_remote symlink safety: symlink or its target was removed"
+  fi
 }
 
 echo "quoting (bin/rcargo, bin/rtest: two shell levels)"
@@ -428,6 +524,8 @@ echo "stale reap (bin/rbuild/remote.sh: a dead-pid lock reaped by racers)"
 test_stale_reap
 echo "prune_remote (bin/rbuild/remote.sh: age + free-space floor)"
 test_prune_remote
+echo "prune_remote edge cases (bin/rbuild/remote.sh: 0-day/0-GB no-op, oldest-first, leading-zero days, symlinks)"
+test_prune_remote_edge_cases
 
 if [ "$fails" -eq 0 ]; then
   echo "all checks passed (${sh_under_test}: $("$sh_under_test" -c 'echo "$BASH_VERSION"'))"
