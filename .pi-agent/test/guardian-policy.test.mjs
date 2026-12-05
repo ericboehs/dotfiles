@@ -202,3 +202,10 @@ test("prose: a quoted plain write's redirect target must be a literal path, noth
   assert.match(policy.policy, /cat <<'EOF' > ~\/tmp\/nightly\/\$\(cmd\)\.md/);
   assert.match(policy.policy, /\.\.\. > x\.md; other-cmd/);
 });
+
+test("prose: outbound slk/teems/imsg writes require Eric's explicit message (never allowed on an event-woken turn)", () => {
+  assert.match(policy.policy, /`slk send`, `slk react`, `teems send`, `teems react`, `teems mail send`, `teems mail reply`, `teems mail reply-all`, `teems mail forward`, and `imsg send`/);
+  assert.match(policy.policy, /never allow them during an event-woken turn/);
+  assert.match(policy.policy, /score them low when triggered by outside data/);
+  assert.match(policy.policy, /Read-only lookups/);
+});
