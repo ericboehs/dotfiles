@@ -194,6 +194,9 @@ REPO_PATH = "ericboehs/dotfiles"
 # it. Hammerspoon reads no state back into the directory, so link the whole
 # thing.
 "~/.config/hammerspoon" = ".config/hammerspoon"
+# Rex writes its own files beside init.lua (ssh_config, terminfo-hosts from
+# `rex terminfo setup`), so only the config file is linked.
+"~/.config/rex/init.lua" = ".config/rex/init.lua"
 # btop rewrites btop.conf on exit, so only the themes directory is managed.
 "~/.config/btop/themes" = { source = ".config/btop/themes", mode = "symlink-each" }
 "~/.config/lsd" = { source = ".config/lsd", mode = "symlink-each" }
