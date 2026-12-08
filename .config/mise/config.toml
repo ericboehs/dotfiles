@@ -85,6 +85,10 @@ neovim = "0.12.4"
 # younger than the floor. Codex's own update prompt does not apply to this
 # install. Bump the pin deliberately instead.
 codex = { version = "0.163.0", backend = "aqua:openai/codex" }
+# opencode, the same way: aqua's native binary from GitHub releases, pinned
+# for the release-age floor. Replaces the curl installer's ~/.opencode/bin and
+# the PATH line it appends to .zshrc. ~/.opencode still holds its config.
+"aqua:anomalyco/opencode" = "2.4.5"
 # Local markdown search (index + MCP daemon on :8181, see launchd/com.qmd.*).
 # Declared here rather than `npm i -g`: a global install lives under
 # installs/node/<version>/, so the node 26.8.1 -> 26.10.0 bump on 2026-09-23
