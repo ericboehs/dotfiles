@@ -155,6 +155,19 @@ class TriageDeckTest < Minitest::Test
     assert_match(/5 older items left out/, err)
   end
 
+  def test_a_large_deck_drops_the_oldest_bodies_to_fit_the_canvas
+    items = (1..25).map do |n|
+      item("s-#{n}", 'slack', "17960#{format('%05d', n)}.000100").merge('body' => 'b' * 30_000)
+    end
+    fake('slk', out: deck(*items))
+    got, = run_deck('--no-teams', '--no-outlook')
+
+    assert_operator JSON.generate(got).bytesize, :<=, 240 * 1024
+    assert_equal 25, got['items'].size
+    assert got['items'].first.key?('body')
+    refute got['items'].last.key?('body')
+  end
+
   def test_empty_everywhere_says_nothing_unread
     fake('slk', out: deck)
     fake_teems(chats: deck, mail: deck)

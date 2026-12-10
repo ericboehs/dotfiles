@@ -39,6 +39,8 @@ module TriageDeck
   PROMPT_MAX = 3800
   MAX_ACTIONS = 8
   ID_MAX = 40
+  # The canvas refuses a whole widget spec over 256 KB; stay under it with room for the envelope
+  DECK_MAX_BYTES = 240 * 1024
   LINE_FIELDS = %w[host account mailbox folder to badge from at].freeze
   TEXT_FIELDS = { 'summary' => TEXT_MAX, 'body' => EMAIL_BODY_MAX, 'bodyHtml' => EMAIL_BODY_MAX }.freeze
   LOOKUP_FIELDS = %w[userId user_id email upn login handle].freeze
@@ -203,7 +205,19 @@ module TriageDeck
       @err.puts "triage-deck: #{dropped} older items left out (limit #{@opts[:limit]})" if dropped.positive?
       subtitle = [counts.join(', '), *failed.map { "#{_1} unavailable" }].reject(&:empty?).join('; ')
       subtitle = 'Nothing unread' if subtitle.empty?
-      { 'type' => 'triage-deck', 'title' => 'Triage', 'subtitle' => subtitle[0, 160], 'items' => items.first(@opts[:limit]) }
+      fit({ 'type' => 'triage-deck', 'title' => 'Triage', 'subtitle' => subtitle[0, 160], 'items' => items.first(@opts[:limit]) })
+    end
+
+    # Drop bodies, then photos, from the oldest items until the deck fits the canvas's size limit
+    def fit(deck)
+      %w[bodyHtml body avatarData].each do |key|
+        deck['items'].reverse_each do |it|
+          return deck if JSON.generate(deck).bytesize <= DECK_MAX_BYTES
+
+          it.delete(key)
+        end
+      end
+      deck
     end
 
     # The canvas refuses a whole deck over one bad item: keep only the fields its triage-deck
