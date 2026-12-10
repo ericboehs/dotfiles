@@ -12,14 +12,16 @@
 #   teems mail list --unread --deck --workspace NAME       (same host)
 # and merges their items newest first, capped at --limit (25, the canvas's maximum). It writes the
 # widget spec to --out (default ~/.cache/triage-deck/deck.json, mode 0600) and prints that path,
-# so an agent posts it with canvas kind=widget path=<file>. --stdout prints the JSON instead.
-# A source that fails or times out is named in the subtitle and on stderr; the rest still post.
-# --teams-host local runs teems here.
+# so an agent posts it with canvas kind=widget path=<file>. --stdout prints the JSON instead, with
+# sender-written titles and bodies in it unmarked, so an agent uses the path mode, never --stdout.
+# A source that fails or times out (TRIAGE_DECK_TIMEOUT seconds, default 120) is named in the
+# subtitle and on stderr; the rest still post. --teams-host local runs teems here.
 
 require 'json'
 require 'open3'
 require 'optparse'
 require 'fileutils'
+require 'securerandom'
 require 'shellwords'
 require 'time'
 require 'timeout'
@@ -27,27 +29,54 @@ require 'timeout'
 module TriageDeck
   MAX_ITEMS = 25
   SOURCE_TIMEOUT = 120
+  KILL_GRACE = 2
   WORKSPACE_RE = /\A[A-Za-z0-9 ._-]{1,40}\z/
-  AVATAR_RE = %r{\Adata:image/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+\z}
+  WORKSPACE_ARG_RE = /\A[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}\z/
+  AVATAR_RE = %r{\Adata:image/(png|jpe?g|gif|webp);base64,[A-Za-z0-9+/=]+\z}i
   AVATAR_MAX = 32 * 1024
+  TEXT_MAX = 16 * 1024
+  EMAIL_BODY_MAX = 64 * 1024
+  PROMPT_MAX = 3800
+  MAX_ACTIONS = 8
+  ID_MAX = 40
+  LINE_FIELDS = %w[host account mailbox folder to badge from at].freeze
+  TEXT_FIELDS = { 'summary' => TEXT_MAX, 'body' => EMAIL_BODY_MAX, 'bodyHtml' => EMAIL_BODY_MAX }.freeze
+  LOOKUP_FIELDS = %w[userId user_id email upn login handle].freeze
+  LOOKUP_MAX = 160
+  BUTTON_OPS = %w[mail.archive mail.body mail.read mail.trash mail.undo outlook.archive outlook.read outlook.trash
+                  slack.read].freeze
+  REPLY_OPS = %w[mail.reply].freeze
+  ACTION_ROLES = %w[flag trash archive read].freeze
+  MESSAGE_ID_RE = /\A[!-;=?-~]{3,254}\z/
+  DIRECT_KEY_RE = /\A[A-Za-z][A-Za-z0-9_]{0,31}\z/
+  DIRECT_MAX_KEYS = 12
+  DIRECT_MAX_BYTES = 2048
+  DIRECT_MAX_STRING = 160
   DEFAULT_OUT = File.join(Dir.home, '.cache', 'triage-deck', 'deck.json')
 
   Source = Struct.new(:name, :argv, keyword_init: true)
 
   class CLI
-    def initialize(argv, out: $stdout, err: $stderr)
+    def initialize(argv, out: $stdout, err: $stderr, env: ENV)
       @argv = argv.dup
       @out = out
       @err = err
+      @timeout = timeout_from(env['TRIAGE_DECK_TIMEOUT'])
       @opts = { out: DEFAULT_OUT, stdout: false, limit: MAX_ITEMS, teams_host: 'gfew', workspace: 'VA',
                 slack: true, teams: true, outlook: true }
     end
 
     def run
       parse!
+    rescue OptionParser::ParseError, ArgumentError => e
+      @err.puts "triage-deck: #{e.message}"
+      2
+    else
       results = sources.map { |src| Thread.new { [src.name, fetch(src)] } }.map(&:value)
-      deck = merge(results)
-      json = JSON.generate(deck)
+      publish(JSON.generate(merge(results)))
+    end
+
+    def publish(json)
       if @opts[:stdout]
         @out.puts json
       else
@@ -55,9 +84,9 @@ module TriageDeck
         @out.puts @opts[:out]
       end
       0
-    rescue OptionParser::ParseError, ArgumentError => e
-      @err.puts "triage-deck: #{e.message}"
-      2
+    rescue SystemCallError => e
+      @err.puts "triage-deck: cannot write #{@opts[:out]} (#{e.message})"
+      1
     end
 
     def parse!
@@ -73,7 +102,12 @@ module TriageDeck
         o.on('--no-outlook') { @opts[:outlook] = false }
       end.parse!(@argv)
       raise ArgumentError, "bad --teams-host #{@opts[:teams_host].inspect}" unless @opts[:teams_host].match?(/\A[A-Za-z0-9][A-Za-z0-9._-]{0,62}\z/)
-      raise ArgumentError, "bad --workspace #{@opts[:workspace].inspect}" unless @opts[:workspace].match?(WORKSPACE_RE)
+      raise ArgumentError, "bad --workspace #{@opts[:workspace].inspect}" unless @opts[:workspace].match?(WORKSPACE_ARG_RE)
+    end
+
+    def timeout_from(value)
+      text = value.to_s.strip
+      text.match?(/\A\d+(\.\d+)?\z/) && text.to_f.positive? ? text.to_f : SOURCE_TIMEOUT
     end
 
     def sources
@@ -89,7 +123,8 @@ module TriageDeck
       return Source.new(name: name, argv: argv) if @opts[:teams_host] == 'local'
 
       remote = "zsh -lc #{Shellwords.escape(Shellwords.join(argv))}"
-      Source.new(name: name, argv: ['ssh', '-o', 'BatchMode=yes', '-o', 'ClearAllForwardings=yes', @opts[:teams_host], remote])
+      Source.new(name: name, argv: ['ssh', '-o', 'BatchMode=yes', '-o', 'ClearAllForwardings=yes', '-o', 'ConnectTimeout=10',
+                                    @opts[:teams_host], remote])
     end
 
     # [items, nil] or [nil, reason]
@@ -97,28 +132,52 @@ module TriageDeck
       stdout, stderr, status = run_cmd(src.argv)
       return [nil, "exit #{status.exitstatus}: #{last_line(stderr)}"] unless status.success?
 
-      spec = JSON.parse(stdout)
+      spec = parse_json(stdout)
       items = spec.is_a?(Hash) && spec['items'].is_a?(Array) ? spec['items'] : nil
       items ? [items, nil] : [nil, 'no items in its output']
     rescue JSON::ParserError
       [nil, 'output was not JSON']
     rescue Timeout::Error
-      [nil, "timed out after #{SOURCE_TIMEOUT}s"]
+      [nil, "timed out after #{format('%g', @timeout)}s"]
     rescue SystemCallError => e
       [nil, e.message]
+    end
+
+    def parse_json(text)
+      JSON.parse(text)
+    rescue JSON::ParserError
+      lines = text.lines
+      lines.each_index do |i|
+        next unless i.positive? && lines[i].start_with?('{')
+
+        return JSON.parse(lines[i..].join)
+      rescue JSON::ParserError
+        next
+      end
+      raise JSON::ParserError, 'no JSON object in the output'
     end
 
     def run_cmd(argv)
       Open3.popen3(*argv) do |stdin, out, err, wait|
         stdin.close
-        reader = Thread.new { out.read }
-        err_reader = Thread.new { err.read }
-        unless wait.join(SOURCE_TIMEOUT)
-          Process.kill('TERM', wait.pid) rescue nil # rubocop:disable Style/RescueModifier
-          raise Timeout::Error
+        readers = [out, err].map do |io|
+          Thread.new { io.read }.tap { |t| t.report_on_exception = false }
         end
-        [reader.value, err_reader.value, wait.value]
+        stop(wait) unless wait.join(@timeout)
+        [*readers.map(&:value), wait.value]
       end
+    end
+
+    def stop(wait)
+      signal('TERM', wait.pid)
+      signal('KILL', wait.pid) unless wait.join(KILL_GRACE)
+      raise Timeout::Error
+    end
+
+    def signal(name, pid)
+      Process.kill(name, pid)
+    rescue SystemCallError
+      nil
     end
 
     def last_line(text)
@@ -139,7 +198,7 @@ module TriageDeck
         counts << "#{clean.size} #{name}"
         items.concat(clean)
       end
-      items = items.uniq { |it| it['id'] }.sort_by { |it| -stamp(it['at']) }
+      items = items.uniq { |it| it['id'] }.sort_by { |it| [-stamp(it['at']), it['id']] }
       dropped = items.size - @opts[:limit]
       @err.puts "triage-deck: #{dropped} older items left out (limit #{@opts[:limit]})" if dropped.positive?
       subtitle = [counts.join(', '), *failed.map { "#{_1} unavailable" }].reject(&:empty?).join('; ')
@@ -147,24 +206,121 @@ module TriageDeck
       { 'type' => 'triage-deck', 'title' => 'Triage', 'subtitle' => subtitle[0, 160], 'items' => items.first(@opts[:limit]) }
     end
 
-    # The canvas refuses a whole deck over one bad item: drop what it would refuse, trim what it
-    # would trim.
+    # The canvas refuses a whole deck over one bad item: keep only the fields its triage-deck
+    # schema reads, drop what it would refuse, trim what it would trim.
     def clean_item(item)
       return nil unless item.is_a?(Hash)
       return nil unless [item['id'], item['source'], item['title']].all? { _1.is_a?(String) && !_1.strip.empty? }
-      return nil if item['id'].length > 40
 
-      item = item.dup
-      item.delete('workspace') unless item['workspace'].is_a?(String) && item['workspace'].match?(WORKSPACE_RE)
+      out = { 'id' => item['id'].gsub(/\s+/, ' ').strip[0, ID_MAX], 'source' => item['source'], 'title' => item['title'] }
+      LINE_FIELDS.each { |key| out[key] = item[key] if item[key].is_a?(String) }
+      out['at'] = item['at'].to_s if item['at'].is_a?(Numeric)
+      workspace = item['workspace']
+      out['workspace'] = workspace.strip if workspace.is_a?(String) && workspace.strip.match?(WORKSPACE_RE)
+      TEXT_FIELDS.each do |key, max|
+        text = clip(item[key], max)
+        out[key] = text if text
+      end
       avatar = item['avatarData']
-      item.delete('avatarData') unless avatar.is_a?(String) && avatar.length <= AVATAR_MAX && avatar.match?(AVATAR_RE)
-      item.delete('url') unless item['url'].is_a?(String) && item['url'].start_with?('https://')
-      item
+      out['avatarData'] = avatar if avatar.is_a?(String) && avatar.length <= AVATAR_MAX && avatar.match?(AVATAR_RE)
+      out['url'] = item['url'] if item['url'].is_a?(String) && item['url'].match?(%r{\Ahttps://\S+\z}) && item['url'].length <= 2000
+      LOOKUP_FIELDS.each { |key| out[key] = item[key] if item[key].is_a?(String) && item[key].length <= LOOKUP_MAX }
+      mail_id = message_id(item['messageId'])
+      out['messageId'] = mail_id if mail_id
+      out['unread'] = item['unread'] if [true, false].include?(item['unread'])
+      actions = clean_actions(item['actions'])
+      out['actions'] = actions if actions
+      reply = clean_reply(item['reply'], mail_id)
+      out['reply'] = reply if reply
+      out
     end
 
-    # Seconds since the epoch for a Slack ts or an ISO 8601 stamp; 0 (last) when unreadable.
+    def clip(value, max)
+      return nil unless value.is_a?(String)
+
+      text = value.gsub(/\r\n?/, "\n")
+      return nil if text.strip.empty?
+
+      text.bytesize > max ? text.byteslice(0, max).scrub('') : text
+    end
+
+    def message_id(value)
+      return nil unless value.is_a?(String)
+
+      text = value.gsub(/\s+/, ' ').strip
+      return nil if text.empty? || text.length > 252
+
+      wrapped = text.start_with?('<') || text.end_with?('>')
+      return nil if wrapped && !(text.start_with?('<') && text.end_with?('>'))
+
+      bare = wrapped ? text[1..-2] : text
+      bare.match?(MESSAGE_ID_RE) && bare.include?('@') ? text : nil
+    end
+
+    def prompt(value)
+      return '' if value.nil?
+      return nil unless value.is_a?(String) && value.bytesize <= TEXT_MAX
+
+      value[0, PROMPT_MAX]
+    end
+
+    def clean_actions(actions)
+      return nil unless actions.is_a?(Array)
+
+      actions.filter_map { |a| clean_action(a) }.first(MAX_ACTIONS)
+    end
+
+    def clean_action(action)
+      return nil unless action.is_a?(Hash) && action['label'].is_a?(String) && !action['label'].strip.empty?
+
+      text = prompt(action['prompt'])
+      act = action['direct'].nil? ? nil : direct(action['direct'], BUTTON_OPS, text: false)
+      return nil if text.nil? || (!action['direct'].nil? && act.nil?) || (act.nil? && text.strip.empty?)
+
+      out = { 'label' => action['label'] }
+      out['prompt'] = text unless text.empty?
+      out['direct'] = act if act
+      out['role'] = action['role'] if ACTION_ROLES.include?(action['role'])
+      out['style'] = 'primary' if action['style'] == 'primary'
+      out
+    end
+
+    def clean_reply(reply, mail_id)
+      return nil unless reply.is_a?(Hash)
+
+      out = {}
+      out['placeholder'] = reply['placeholder'] if reply['placeholder'].is_a?(String)
+      %w[draftPrompt sendPrompt].each do |key|
+        text = prompt(reply[key])
+        out[key] = text if text && !text.strip.empty?
+      end
+      act = reply['direct'].nil? ? nil : direct(reply['direct'], REPLY_OPS, text: true)
+      given = act && (act['messageId'].nil? || act['messageId'] == '' ? mail_id : message_id(act['messageId']))
+      out['direct'] = act.merge('messageId' => given) if given
+      out.empty? ? nil : out
+    end
+
+    def direct(value, ops, text:)
+      return nil unless value.is_a?(Hash) && ops.include?(value['op'])
+      return nil if value.size > DIRECT_MAX_KEYS || (!text && value.key?('text'))
+      return nil unless value.all? { |key, v| key.match?(DIRECT_KEY_RE) && direct_value?(v) }
+
+      JSON.generate(value).bytesize <= DIRECT_MAX_BYTES ? value : nil
+    end
+
+    def direct_value?(value)
+      case value
+      when String then value.length <= DIRECT_MAX_STRING
+      when Integer, true, false then true
+      when Float then value.finite?
+      else false
+      end
+    end
+
+    # Seconds since the epoch for a Slack ts, an epoch in ms or an ISO 8601 stamp; 0 (last) when unreadable.
     def stamp(at)
       text = at.to_s
+      return text.to_f / 1000 if text.match?(/\A\d{13}(\.\d+)?\z/)
       return text.to_f if text.match?(/\A\d{9,11}(\.\d+)?\z/)
 
       Time.iso8601(text).to_f
@@ -173,10 +329,29 @@ module TriageDeck
     end
 
     def write(json)
-      FileUtils.mkdir_p(File.dirname(@opts[:out]), mode: 0o700)
-      tmp = "#{@opts[:out]}.#{Process.pid}.tmp"
-      File.open(tmp, File::WRONLY | File::CREAT | File::TRUNC, 0o600) { |f| f.write(json) }
+      dir = File.dirname(@opts[:out])
+      FileUtils.mkdir_p(dir, mode: 0o700)
+      File.chmod(0o700, dir) if dir == File.dirname(DEFAULT_OUT) && File.stat(dir).owned?
+      tmp = temp_path
+      created = false
+      File.open(tmp, File::WRONLY | File::CREAT | File::EXCL | File::NOFOLLOW, 0o600) do |f|
+        created = true
+        f.write(json)
+      end
       File.rename(tmp, @opts[:out])
+      created = false
+    ensure
+      remove(tmp) if created
+    end
+
+    def temp_path
+      "#{@opts[:out]}.#{Process.pid}.#{SecureRandom.hex(6)}.tmp"
+    end
+
+    def remove(path)
+      File.unlink(path)
+    rescue SystemCallError
+      nil
     end
   end
 end
