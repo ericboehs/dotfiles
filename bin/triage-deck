@@ -1,0 +1,184 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# triage-deck: one triage-deck canvas widget from every source, ready to post.
+#
+#   triage-deck [--out FILE] [--stdout] [--limit N] [--teams-host HOST] [--workspace NAME]
+#               [--no-slack] [--no-teams] [--no-outlook]
+#
+# Runs, at the same time:
+#   slk unread --deck                                      (this Mac)
+#   teems chats --unread --deck --workspace NAME           (over ssh on --teams-host, default gfew)
+#   teems mail list --unread --deck --workspace NAME       (same host)
+# and merges their items newest first, capped at --limit (25, the canvas's maximum). It writes the
+# widget spec to --out (default ~/.cache/triage-deck/deck.json, mode 0600) and prints that path,
+# so an agent posts it with canvas kind=widget path=<file>. --stdout prints the JSON instead.
+# A source that fails or times out is named in the subtitle and on stderr; the rest still post.
+# --teams-host local runs teems here.
+
+require 'json'
+require 'open3'
+require 'optparse'
+require 'fileutils'
+require 'shellwords'
+require 'time'
+require 'timeout'
+
+module TriageDeck
+  MAX_ITEMS = 25
+  SOURCE_TIMEOUT = 120
+  WORKSPACE_RE = /\A[A-Za-z0-9 ._-]{1,40}\z/
+  AVATAR_RE = %r{\Adata:image/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+\z}
+  AVATAR_MAX = 32 * 1024
+  DEFAULT_OUT = File.join(Dir.home, '.cache', 'triage-deck', 'deck.json')
+
+  Source = Struct.new(:name, :argv, keyword_init: true)
+
+  class CLI
+    def initialize(argv, out: $stdout, err: $stderr)
+      @argv = argv.dup
+      @out = out
+      @err = err
+      @opts = { out: DEFAULT_OUT, stdout: false, limit: MAX_ITEMS, teams_host: 'gfew', workspace: 'VA',
+                slack: true, teams: true, outlook: true }
+    end
+
+    def run
+      parse!
+      results = sources.map { |src| Thread.new { [src.name, fetch(src)] } }.map(&:value)
+      deck = merge(results)
+      json = JSON.generate(deck)
+      if @opts[:stdout]
+        @out.puts json
+      else
+        write(json)
+        @out.puts @opts[:out]
+      end
+      0
+    rescue OptionParser::ParseError, ArgumentError => e
+      @err.puts "triage-deck: #{e.message}"
+      2
+    end
+
+    def parse!
+      OptionParser.new do |o|
+        o.banner = 'usage: triage-deck [options]'
+        o.on('--out FILE') { |v| @opts[:out] = File.expand_path(v) }
+        o.on('--stdout') { @opts[:stdout] = true }
+        o.on('--limit N', Integer) { |v| @opts[:limit] = v.clamp(1, MAX_ITEMS) }
+        o.on('--teams-host HOST') { |v| @opts[:teams_host] = v }
+        o.on('--workspace NAME') { |v| @opts[:workspace] = v }
+        o.on('--no-slack') { @opts[:slack] = false }
+        o.on('--no-teams') { @opts[:teams] = false }
+        o.on('--no-outlook') { @opts[:outlook] = false }
+      end.parse!(@argv)
+      raise ArgumentError, "bad --teams-host #{@opts[:teams_host].inspect}" unless @opts[:teams_host].match?(/\A[A-Za-z0-9][A-Za-z0-9._-]{0,62}\z/)
+      raise ArgumentError, "bad --workspace #{@opts[:workspace].inspect}" unless @opts[:workspace].match?(WORKSPACE_RE)
+    end
+
+    def sources
+      list = []
+      list << Source.new(name: 'Slack', argv: %w[slk unread --deck]) if @opts[:slack]
+      list << teems('Teams', %w[chats --unread --deck]) if @opts[:teams]
+      list << teems('Outlook', %w[mail list --unread --deck]) if @opts[:outlook]
+      list
+    end
+
+    def teems(name, args)
+      argv = ['teems', *args, '--workspace', @opts[:workspace]]
+      return Source.new(name: name, argv: argv) if @opts[:teams_host] == 'local'
+
+      remote = "zsh -lc #{Shellwords.escape(Shellwords.join(argv))}"
+      Source.new(name: name, argv: ['ssh', '-o', 'BatchMode=yes', '-o', 'ClearAllForwardings=yes', @opts[:teams_host], remote])
+    end
+
+    # [items, nil] or [nil, reason]
+    def fetch(src)
+      stdout, stderr, status = run_cmd(src.argv)
+      return [nil, "exit #{status.exitstatus}: #{last_line(stderr)}"] unless status.success?
+
+      spec = JSON.parse(stdout)
+      items = spec.is_a?(Hash) && spec['items'].is_a?(Array) ? spec['items'] : nil
+      items ? [items, nil] : [nil, 'no items in its output']
+    rescue JSON::ParserError
+      [nil, 'output was not JSON']
+    rescue Timeout::Error
+      [nil, "timed out after #{SOURCE_TIMEOUT}s"]
+    rescue SystemCallError => e
+      [nil, e.message]
+    end
+
+    def run_cmd(argv)
+      Open3.popen3(*argv) do |stdin, out, err, wait|
+        stdin.close
+        reader = Thread.new { out.read }
+        err_reader = Thread.new { err.read }
+        unless wait.join(SOURCE_TIMEOUT)
+          Process.kill('TERM', wait.pid) rescue nil # rubocop:disable Style/RescueModifier
+          raise Timeout::Error
+        end
+        [reader.value, err_reader.value, wait.value]
+      end
+    end
+
+    def last_line(text)
+      text.to_s.lines.map(&:strip).reject(&:empty?).last.to_s[0, 200]
+    end
+
+    def merge(results)
+      counts = []
+      failed = []
+      items = []
+      results.each do |name, (got, reason)|
+        if reason
+          failed << name
+          @err.puts "triage-deck: #{name} unavailable (#{reason})"
+          next
+        end
+        clean = got.filter_map { |it| clean_item(it) }
+        counts << "#{clean.size} #{name}"
+        items.concat(clean)
+      end
+      items = items.uniq { |it| it['id'] }.sort_by { |it| -stamp(it['at']) }
+      dropped = items.size - @opts[:limit]
+      @err.puts "triage-deck: #{dropped} older items left out (limit #{@opts[:limit]})" if dropped.positive?
+      subtitle = [counts.join(', '), *failed.map { "#{_1} unavailable" }].reject(&:empty?).join('; ')
+      subtitle = 'Nothing unread' if subtitle.empty?
+      { 'type' => 'triage-deck', 'title' => 'Triage', 'subtitle' => subtitle[0, 160], 'items' => items.first(@opts[:limit]) }
+    end
+
+    # The canvas refuses a whole deck over one bad item: drop what it would refuse, trim what it
+    # would trim.
+    def clean_item(item)
+      return nil unless item.is_a?(Hash)
+      return nil unless [item['id'], item['source'], item['title']].all? { _1.is_a?(String) && !_1.strip.empty? }
+      return nil if item['id'].length > 40
+
+      item = item.dup
+      item.delete('workspace') unless item['workspace'].is_a?(String) && item['workspace'].match?(WORKSPACE_RE)
+      avatar = item['avatarData']
+      item.delete('avatarData') unless avatar.is_a?(String) && avatar.length <= AVATAR_MAX && avatar.match?(AVATAR_RE)
+      item.delete('url') unless item['url'].is_a?(String) && item['url'].start_with?('https://')
+      item
+    end
+
+    # Seconds since the epoch for a Slack ts or an ISO 8601 stamp; 0 (last) when unreadable.
+    def stamp(at)
+      text = at.to_s
+      return text.to_f if text.match?(/\A\d{9,11}(\.\d+)?\z/)
+
+      Time.iso8601(text).to_f
+    rescue ArgumentError
+      0
+    end
+
+    def write(json)
+      FileUtils.mkdir_p(File.dirname(@opts[:out]), mode: 0o700)
+      tmp = "#{@opts[:out]}.#{Process.pid}.tmp"
+      File.open(tmp, File::WRONLY | File::CREAT | File::TRUNC, 0o600) { |f| f.write(json) }
+      File.rename(tmp, @opts[:out])
+    end
+  end
+end
+
+exit TriageDeck::CLI.new(ARGV).run if $PROGRAM_NAME == __FILE__
