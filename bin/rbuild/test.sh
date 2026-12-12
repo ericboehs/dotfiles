@@ -126,6 +126,11 @@ test_rtest_normal_failure_reruns() {
     "$sh_under_test" "$rtest" bin/test test/foo_test.rb
   ) >"$out" 2>"$err"
   rc=$?
+  if ruby -rjson -e 'rows = File.readlines(ARGV.first).map { |l| JSON.parse(l) }; exit(rows.size == 1 && rows.first.values_at("host", "reruns", "rc") == ["gfew", 1, 0])' "$work/home/.local/state/rbuild.jsonl"; then
+    pass "call log: one remote run with one local file retry"
+  else
+    fail "call log: incorrect remote run or local retry count"
+  fi
   if [ "$rc" != 75 ]; then
     pass "0-runs condition: a normal failing remote run (rc 1, real summary) does not exit 75"
   else

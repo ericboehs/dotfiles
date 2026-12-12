@@ -9,7 +9,7 @@ t, tool, worktree, host, slot, wait, sync, run, total, rc, pid, lane, retry_time
 args = STDIN.read.force_encoding("UTF-8").scrub.split("\0", -1)
 args.pop
 # Omit the entire command for credential-bearing options, assignments and authenticated URLs.
-sensitive = args.any? do |arg|
+sensitive = args.include?("login") || args.any? do |arg|
   arg.match?(/\A\w+=|token|password|secret|api[-_]?key|authorization|:\/\/[^\/]*@/i)
 end
 args.select! { |arg| arg.end_with?(".rb") } if tool == "rtest"
