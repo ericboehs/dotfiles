@@ -54,6 +54,9 @@ if [ "$host" = local ]; then
   cd "$root/rust" && source "$here/cargo-env.sh"
   [ -n "${CONTRACT_FRONT:-}${CONTRACT_STRICT:-}" ] && export BUNDLE_PATH=${BUNDLE_PATH:-$HOME/.cache/botsun-neutral-bundle}
   log_phase run
+  if [[ $# == 2 && $1 == test && $2 == --workspace && -f test-workspace.sh ]]; then
+    nice -n 10 heavy sh test-workspace.sh; exit $?
+  fi
   nice -n 10 heavy cargo "$@"; exit $?
 fi
 log_phase sync
@@ -64,7 +67,11 @@ out=$(mktemp)
 # remote_env's exports go inside the -lc script, not before $SHELL is invoked: $SHELL -lc is a
 # login shell (-l), which re-reads the remote's profile and can reset PATH/TMPDIR/CMAKE — setting
 # them inside -lc means they're the last word, after the profile, not before it.
-inner="$(remote_env "$host" "$name") nice -n 5 cargo $(printf '%q ' "$@")"
+cmd=(cargo "$@")
+if [[ $# == 2 && $1 == test && $2 == --workspace && -f $root/rust/test-workspace.sh ]]; then
+  cmd=(sh test-workspace.sh)
+fi
+inner="$(remote_env "$host" "$name") nice -n 5 $(printf '%q ' "${cmd[@]}")"
 log_phase run
 "${SSH[@]}" "$host" "cd ~/tmp/rcargo/\"$name\"/rust && \$SHELL $(quote_lc "$inner")" \
   2>&1 | tee "$out"
