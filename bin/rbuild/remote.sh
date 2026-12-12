@@ -8,7 +8,7 @@
 # Both are otherwise ordinary (unprefixed) shell vars that take_slot/pick_host set as they run;
 # clearing any inherited value here means a stray HELD=/something in the calling environment can
 # never make a later "rm -rf \"\$HELD\"" delete something this script never locked.
-unset GFEW_DOWN HELD
+unset GFEW_DOWN HELD log_tool
 case "$(uname)" in
   Darwin) LOCKS=$HOME/Library/Caches/rbuild/locks ;;
   *) LOCKS=${XDG_CACHE_HOME:-$HOME/.cache}/rbuild/locks ;;
@@ -18,6 +18,45 @@ esac
 # running too — reaping that is a separate, not-cheap problem).
 SSH=(ssh -o ClearAllForwardings=yes -o ConnectTimeout=5 -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
 mkdir -p "$LOCKS"
+
+# Use bash 3.2's SECONDS for elapsed time. Close the active phase even on early exit.
+log_phase() {
+  local now=$SECONDS
+  case $phase in
+    wait) wait_s=$((wait_s + now - phase_start)) ;;
+    sync) sync_s=$((sync_s + now - phase_start)) ;;
+    run) run_s=$((run_s + now - phase_start)) ;;
+    rerun) rerun_local_s=$((rerun_local_s + now - phase_start)) ;;
+  esac
+  phase=${1:-} phase_start=$now
+}
+
+log_start() {
+  log_tool=$1; shift
+  log_start_s=$SECONDS log_time=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)
+  phase='' wait_s=0 sync_s=0 run_s=0 rerun_local_s=0 reruns=0
+  host=none slot='' root='' out=''
+  log_args=("$@")
+  trap 'log_finish "$?" 2>/dev/null || :' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+}
+
+log_finish() {
+  local status=$1 line dir=$HOME/.local/state
+  log_phase
+  local total=$((SECONDS - log_start_s))
+  [ -z "${HELD:-}" ] || rm -rf "$HELD"
+  [ -z "$out" ] || rm -f "$out"
+  umask 077
+  mkdir -p "$dir" || return
+  # Keep raw arguments off the logger's command line. Empty arrays trip nounset on bash 3.2.
+  line=$(printf '%s\0' ${log_args[@]+"${log_args[@]}"} | ruby --disable-gems "$here/log.rb" \
+    "$log_time" "$log_tool" "${root##*/}" "$host" "$slot" "$wait_s" "$sync_s" "$run_s" \
+    "$total" "$status" "$$" "${PI_SUBAGENT_TITLE:-}" "$rerun_local_s" "$reruns") || return
+  printf '%s\n' "$line" >> "$dir/rbuild.jsonl"
+}
 
 # coop gets a second slot while gfew is unreachable (GFEW_DOWN, set by pick_host when it finds gfew down).
 slots_for() { case $1 in gfew) echo 2 ;; coop) echo "${GFEW_DOWN:+2}" | grep . || echo 1 ;; *) echo 0 ;; esac; }
@@ -84,6 +123,8 @@ take_slot() {
       printf '%s\n' "$$" > "$d/pid.$$" && mv "$d/pid.$$" "$d/pid" && [ "$(cat "$d/pid" 2>/dev/null)" = "$$" ] \
         || { rm -rf "$d"; n=$((n + 1)); continue; }
       HELD=$d
+      # Wrappers already installed cleanup before host selection. Standalone callers still need it.
+      [ -z "${log_tool:-}" ] || return 0
       # EXIT alone isn't enough: without explicit INT/TERM/HUP handlers, bash runs the EXIT trap
       # after a Ctrl-C/kill and then keeps going (rcargo/rtest's own code after the ssh call reads
       # the interrupted run's empty/partial output and can fall through to a full local rerun).
@@ -129,7 +170,7 @@ pick_host() {
   for h in "$@"; do
     [ "$h" = local ] && return
     if take_slot "$h"; then
-      if reachable "$h"; then HOST=$h; return; fi
+      if reachable "$h"; then HOST=$h; slot=${HELD##*.}; return; fi
       [ "$h" = gfew ] && GFEW_DOWN=1
       rm -rf "$HELD"; HELD=
     fi

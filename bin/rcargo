@@ -9,6 +9,7 @@
 set -uo pipefail
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/rbuild
 source "$here/remote.sh"
+log_start rcargo "$@"
 root=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "rcargo: not in a git worktree" >&2; exit 2; }
 # Suffixed with a hash of the full path, not just basename($root): two worktrees with the same
 # dir name (different parents, or the same worktree synced to both gfew and coop) would otherwise
@@ -37,6 +38,7 @@ case ${RCARGO_HOST:-} in '' | gfew | coop | local) ;; *) echo "rcargo: RCARGO_HO
 if [ -n "${CONTRACT_FRONT:-}${CONTRACT_STRICT:-}" ]; then order=(local)
 elif [ -n "${RCARGO_HOST:-}" ]; then order=("$RCARGO_HOST" local)
 else order=(gfew coop local); fi
+log_phase wait
 if remote_only && [ -z "${CONTRACT_FRONT:-}${CONTRACT_STRICT:-}" ]; then
   # RCARGO_HOST=local is ignored here too: lanes may pin gfew or coop, never e14.
   case ${RCARGO_HOST:-} in gfew|coop) order=("$RCARGO_HOST") ;; *) order=(gfew coop) ;; esac
@@ -44,24 +46,30 @@ if remote_only && [ -z "${CONTRACT_FRONT:-}${CONTRACT_STRICT:-}" ]; then
 else
   pick_host "${order[@]}"
 fi
+log_phase
 host=$HOST
 [ "$host" = none ] && { echo "rcargo: no gfew/coop slot within ${RBUILD_WAIT:-3600}s (remote only, not running on e14)" >&2; exit 75; }
 echo "rcargo: $host" >&2
 if [ "$host" = local ]; then
   cd "$root/rust" && source "$here/cargo-env.sh"
-  [ -n "${CONTRACT_FRONT:-}${CONTRACT_STRICT:-}" ] && export BUNDLE_PATH=${BUNDLE_PATH:-/tmp/botsun-neutral-bundle}
+  [ -n "${CONTRACT_FRONT:-}${CONTRACT_STRICT:-}" ] && export BUNDLE_PATH=${BUNDLE_PATH:-$HOME/.cache/botsun-neutral-bundle}
+  log_phase run
   nice -n 10 heavy cargo "$@"; exit $?
 fi
+log_phase sync
 sync_to "$host" "$root" "$name" || { echo "rcargo: sync to $host failed" >&2; exit 3; }
+log_phase
 prune_remote "$host" "$name"
 out=$(mktemp)
 # remote_env's exports go inside the -lc script, not before $SHELL is invoked: $SHELL -lc is a
 # login shell (-l), which re-reads the remote's profile and can reset PATH/TMPDIR/CMAKE — setting
 # them inside -lc means they're the last word, after the profile, not before it.
 inner="$(remote_env "$host" "$name") nice -n 5 cargo $(printf '%q ' "$@")"
+log_phase run
 "${SSH[@]}" "$host" "cd ~/tmp/rcargo/\"$name\"/rust && \$SHELL $(quote_lc "$inner")" \
   2>&1 | tee "$out"
 rc=${PIPESTATUS[0]}
+log_phase
 # A build-script/link failure (bad toolchain, missing cmake/libclang, a full disk on the remote
 # host…) looks nothing like a real test or clippy failure in the code; say so plainly so it isn't
 # mistaken for one.

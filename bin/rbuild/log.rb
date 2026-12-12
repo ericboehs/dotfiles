@@ -1,0 +1,20 @@
+# JSONL schema: t (UTC start), tool, worktree basename, args (joined, max 300 chars),
+# host (gfew/coop/local/none), slot (one-based or null), wait_s (host selection),
+# sync_s (remote sync), run_s (command including remote retries), total_s (wall time),
+# rc (exit status), pid, lane (PI_SUBAGENT_TITLE or empty). Times are whole seconds.
+# rtest adds rerun_local_s and reruns (number of failed files retried locally).
+require "json"
+
+t, tool, worktree, host, slot, wait, sync, run, total, rc, pid, lane, retry_time, count = ARGV.map(&:scrub)
+args = STDIN.read.force_encoding("UTF-8").scrub.split("\0", -1)
+args.pop
+# Omit the entire command for credential-bearing options, assignments and authenticated URLs.
+sensitive = args.any? do |arg|
+  arg.match?(/\A\w+=|token|password|secret|api[-_]?key|authorization|:\/\/[^\/]*@/i)
+end
+args.select! { |arg| arg.end_with?(".rb") } if tool == "rtest"
+row = { t: t, tool: tool, worktree: worktree, args: sensitive ? "[redacted]" : args.join(" ")[0, 300],
+        host: host, slot: slot.empty? ? nil : slot.to_i, wait_s: wait.to_i, sync_s: sync.to_i,
+        run_s: run.to_i, total_s: total.to_i, rc: rc.to_i, pid: pid.to_i, lane: lane }
+row.merge!(rerun_local_s: retry_time.to_i, reruns: count.to_i) if tool == "rtest"
+puts JSON.generate(row)

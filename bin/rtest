@@ -14,6 +14,7 @@
 set -uo pipefail
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/rbuild
 source "$here/remote.sh"
+log_start rtest "${@:2}"
 root=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "rtest: not in a git worktree" >&2; exit 2; }
 # Suffixed with a hash of the full path, not just basename($root): two worktrees with the same
 # dir name (different parents, or the same worktree synced to both gfew and coop) would otherwise
@@ -39,6 +40,12 @@ run_local() {
   cd "$root"
   case $1 in bin/contract) export BUNDLE_PATH=${BUNDLE_PATH:-$HOME/.cache/botsun-neutral-bundle} ;;
              *) export BUNDLE_PATH=${BUNDLE_PATH:-$HOME/Code/github.com/ericboehs/botsun/.bundle/bundle} ;; esac
+  if [ "$reruns" -gt 0 ]; then
+    log_phase rerun
+  else
+    host=local
+    log_phase run
+  fi
   nice -n 10 "$@"
 }
 
@@ -54,6 +61,7 @@ if [ "$cmd" != bin/test ]; then echo "rtest: local" >&2; run_local "$@"; exit $?
 # doesn't exist there on coop, and may resolve to an unrelated checkout on gfew).
 set -- bin/test "${@:2}"
 
+log_phase wait
 if remote_only; then
   # RTEST_HOST=local is ignored here, same as rcargo: lanes may pin gfew or coop, never e14.
   case ${RTEST_HOST:-} in gfew|coop) order=("$RTEST_HOST") ;; *) order=(gfew coop) ;; esac
@@ -61,11 +69,14 @@ if remote_only; then
 else
   pick_host ${RTEST_HOST:-gfew coop} local
 fi
+log_phase
 host=$HOST
 echo "rtest: $host" >&2
 [ "$host" = none ] && { echo "rtest: no gfew/coop slot within ${RBUILD_WAIT:-3600}s (remote only, not running on e14)" >&2; exit 75; }
 [ "$host" = local ] && { run_local "$@"; exit $?; }
+log_phase sync
 if ! sync_to "$host" "$root" "$name"; then
+  log_phase
   # Clear HELD too, not just remove it: the EXIT trap later does `rm -rf "$HELD"` again, and by
   # then another process may have taken that now-empty slot — an unset HELD here keeps the trap
   # from deleting someone else's lock.
@@ -73,6 +84,7 @@ if ! sync_to "$host" "$root" "$name"; then
   remote_only && { echo "rtest: sync to $host failed (remote only)" >&2; exit 75; }
   echo "rtest: sync to $host failed, running locally" >&2; run_local "$@"; exit $?
 fi
+log_phase
 out=$(mktemp)
 # Merged (2>&1): the old `2>/dev/null` on this SSH call threw away whatever the remote cargo/ruby
 # process wrote to its own stderr (bundler errors, panics before any test ran) — exactly the detail
@@ -81,9 +93,11 @@ out=$(mktemp)
 # login shell (-l), which re-reads the remote's profile and can reset PATH/TMPDIR/CMAKE — setting
 # them inside -lc means they're the last word, after the profile, not before it.
 inner="$(remote_env "$host" "$name") nice -n 5 $(printf '%q ' "$@")"
+log_phase run
 "${SSH[@]}" "$host" "cd ~/tmp/rcargo/\"$name\" && \$SHELL $(quote_lc "$inner")" \
   2>&1 | tee "$out"
 rc=${PIPESTATUS[0]}
+log_phase
 # Slot released by remote.sh's EXIT trap, not here: a failed class list below can still need
 # another remote run (the cargo-file rerun further down), which needs this same slot held.
 # bin/test's own summary line ("N runs, M assertions, ... (K processes...)") is the one way to tell
@@ -160,13 +174,15 @@ if remote_only; then
   if [ "${#cargo_files[@]}" -gt 0 ]; then
     echo "rtest: rerunning on $host (they run cargo): ${cargo_files[*]}" >&2
     inner="$(remote_env "$host" "$name") nice -n 5 bin/test $(printf '%q ' "${cargo_files[@]}")"
+    log_phase run
     "${SSH[@]}" "$host" "cd ~/tmp/rcargo/\"$name\" && \$SHELL $(quote_lc "$inner")" 2>&1
     rc_remote=$?
+    log_phase
   fi
-  rc_local=0
-  if [ "${#files[@]}" -gt 0 ]; then run_local bin/test "${files[@]}"; rc_local=$?; fi
-  [ "$rc_remote" -eq 0 ] && [ "$rc_local" -eq 0 ] && [ "$missing" -eq 0 ]; exit $?
+else
+  rc_remote=0
 fi
 rc_local=0
-if [ "${#files[@]}" -gt 0 ]; then run_local bin/test "${files[@]}"; rc_local=$?; fi
-[ "$rc_local" -eq 0 ] && [ "$missing" -eq 0 ]
+reruns=${#files[@]}
+if [ "$reruns" -gt 0 ]; then run_local bin/test "${files[@]}"; rc_local=$?; fi
+[ "$rc_remote" -eq 0 ] && [ "$rc_local" -eq 0 ] && [ "$missing" -eq 0 ]
