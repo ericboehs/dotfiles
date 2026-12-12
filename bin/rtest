@@ -37,7 +37,7 @@ name_ok "$name" || { echo "rtest: worktree dir name '$name' isn't safe for a rem
 
 run_local() {
   cd "$root"
-  case $1 in bin/contract) export BUNDLE_PATH=${BUNDLE_PATH:-/tmp/botsun-neutral-bundle} ;;
+  case $1 in bin/contract) export BUNDLE_PATH=${BUNDLE_PATH:-$HOME/.cache/botsun-neutral-bundle} ;;
              *) export BUNDLE_PATH=${BUNDLE_PATH:-$HOME/Code/github.com/ericboehs/botsun/.bundle/bundle} ;; esac
   nice -n 10 "$@"
 }
