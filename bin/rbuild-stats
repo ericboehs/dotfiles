@@ -1,0 +1,33 @@
+#!/usr/bin/env ruby
+# rbuild-stats [hours] - elapsed seconds by tool and host, then longest calls.
+require "json"
+require "time"
+
+hours = Float(ARGV.first || 24, exception: false)
+abort "usage: rbuild-stats [hours]" unless ARGV.size <= 1 && hours&.positive? && hours.finite?
+cutoff = Time.now - hours * 3600
+path = File.expand_path("~/.local/state/rbuild.jsonl")
+rows = []
+if File.file?(path)
+  File.foreach(path) do |line|
+    row = JSON.parse(line)
+    rows << row if Time.iso8601(row.fetch("t")) >= cutoff
+  rescue JSON::ParserError, KeyError, ArgumentError
+    next # Ignore incomplete lines.
+  end
+end
+
+puts "tool   host  calls  wait_s sync_s run_s (total/median)"
+rows.group_by { |r| r.values_at("tool", "host") }.sort.each do |(tool, host), calls|
+  n = calls.size
+  stats = %w[wait_s sync_s run_s].map do |key|
+    times = calls.map { |r| r.fetch(key) }.sort
+    median = (times[(n - 1) / 2] + times[n / 2]) / 2.0
+    "#{times.sum}/#{median}"
+  end
+  printf "%-6s %-5s %5d  %s\n", tool, host, n, stats.join("  ")
+end
+puts "Slowest 10 (total_s, UTC, tool, host, worktree, args)"
+rows.max_by(10) { |r| r["total_s"] }.each do |r|
+  puts (r.values_at("total_s", "t", "tool", "host", "worktree") << r["args"].inspect).join(" ")
+end
