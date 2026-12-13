@@ -11,6 +11,9 @@ rows = []
 if File.file?(path)
   File.foreach(path) do |line|
     row = JSON.parse(line)
+    # Rows from an older log format may lack the numeric fields; skip them.
+    next unless row.is_a?(Hash) && %w[wait_s sync_s run_s total_s].all? { |key| row[key].is_a?(Integer) }
+
     rows << row if Time.iso8601(row.fetch("t")) >= cutoff
   rescue JSON::ParserError, KeyError, ArgumentError
     next # Ignore incomplete lines.

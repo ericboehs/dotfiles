@@ -55,6 +55,40 @@ rc=0
 wait "$wrapper" || rc=$?
 [ "$rc" = 143 ]
 ruby -rjson -e 'rows = File.readlines(ARGV.first); raise unless rows.size == 5 && JSON.parse(rows.last).values_at("rc", "args") == [143, "[redacted]"]' "$HOME/.local/state/rbuild.jsonl"
+# Redaction: every credential form hides the whole command; plain commands stay visible.
+# All values are obviously fake placeholders.
+logged_args() {
+  printf '%s\0' "$@" |
+    ruby "$bin/rbuild/log.rb" 2026-01-01T00:00:00Z rcargo repo local '' 0 0 0 0 0 1 '' '' '' |
+    ruby -rjson -e 'print JSON.parse(STDIN.read).fetch("args")'
+}
+[ "$(logged_args check --workspace)" = "check --workspace" ]
+for form in --auth --pass --passwd --credentials --creds Bearer --private-key --private_key \
+  ghp_FAKE0000 github_pat_FAKE0000 xoxb-FAKE-0000 xoxa-FAKE-0000 xoxp-FAKE-0000 xoxr-FAKE-0000 \
+  sk-FAKE0000 glpat-FAKE0000 AKIAFAKE0000; do
+  [ "$(logged_args publish "$form" FAKE0000)" = "[redacted]" ] || { echo "not redacted: $form" >&2; exit 1; }
+done
+# Credential subcommands never reach a remote host, even pinned or with a free slot.
+printf '#!/bin/bash\necho ssh-called >> "%s/ssh-calls"\nexit 0\n' "$tmp" > "$tmp/ssh"
+printf '#!/bin/bash\necho cargo-local\nexit 0\n' > "$tmp/cargo"
+for sub in login logout publish owner yank; do
+  output=$(RCARGO_HOST=gfew "$BASH" "$bin/rcargo" "$sub" placeholder 2>/dev/null) || exit 1
+  [ "$output" = cargo-local ] || exit 1
+  output=$(RCARGO_HOST=gfew "$BASH" "$bin/rcargo" +stable -Z foo "$sub" 2>/dev/null) || exit 1
+  [ "$output" = cargo-local ] || exit 1
+  rc=0
+  RBUILD_REMOTE_ONLY=1 RBUILD_WAIT=0 "$BASH" "$bin/rcargo" "$sub" placeholder >/dev/null 2>&1 || rc=$?
+  [ "$rc" = 2 ] || { echo "remote-only $sub: rc=$rc" >&2; exit 1; }
+done
+[ ! -e "$tmp/ssh-calls" ]
+# A test filter that merely spells a credential word is still an ordinary cargo run.
+rc=0
+RBUILD_REMOTE_ONLY=1 RBUILD_WAIT=0 "$BASH" "$bin/rcargo" test owner >/dev/null 2>&1 || rc=$?
+[ "$rc" != 2 ]
+# rbuild-stats skips rows missing the numeric fields instead of crashing.
+printf '%s\n' "{\"t\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\",\"tool\":\"rcargo\",\"host\":\"local\"}" '[1]' \
+  >> "$HOME/.local/state/rbuild.jsonl"
+"$bin/rbuild-stats" 1 >/dev/null
 printf '#!/bin/bash\nexit 42\n' > "$tmp/cargo"
 mv "$HOME/.local/state" "$tmp/logs"
 touch "$HOME/.local/state"

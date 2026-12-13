@@ -8,10 +8,13 @@ require "json"
 t, tool, worktree, host, slot, wait, sync, run, total, rc, pid, lane, retry_time, count = ARGV.map(&:scrub)
 args = STDIN.read.force_encoding("UTF-8").scrub.split("\0", -1)
 args.pop
-# Omit the entire command for credential-bearing options, assignments and authenticated URLs.
-sensitive = args.include?("login") || args.any? do |arg|
-  arg.match?(/\A\w+=|token|password|secret|api[-_]?key|authorization|:\/\/[^\/]*@/i)
-end
+# Omit the entire command for credential-bearing options, assignments, authenticated URLs and
+# bare tokens (GitHub, Slack, OpenAI-style, GitLab, AWS key ids).
+SENSITIVE = %r{
+  \A\w+= | token | pass | secret | cred | auth | bearer | api[-_]?key | private[-_]?key |
+  ://[^/]*@ | \A(?:gh[pousr]_ | github_pat_ | xox[abpr]- | sk- | glpat- | AKIA)
+}xi
+sensitive = args.include?("login") || args.any? { |arg| arg.match?(SENSITIVE) }
 args.select! { |arg| arg.end_with?(".rb") } if tool == "rtest"
 row = { t: t, tool: tool, worktree: worktree, args: sensitive ? "[redacted]" : args.join(" ")[0, 300],
         host: host, slot: slot.empty? ? nil : slot.to_i, wait_s: wait.to_i, sync_s: sync.to_i,
