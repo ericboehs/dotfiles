@@ -12,6 +12,11 @@
 # suites) when every argument has a nextest equivalent; see bin/rbuild/nextest.sh. RCARGO_NEXTEST=0
 # keeps plain cargo test.
 set -uo pipefail
+remotes=(gfew coop)
+if [[ $# == 1 && $1 == --hosts ]]; then
+  printf '%s\n' "${remotes[@]}"
+  exit 0
+fi
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/rbuild
 source "$here/remote.sh"
 source "$here/nextest.sh"
@@ -88,11 +93,11 @@ fi
 # RCARGO_HOST must never send a contract run to gfew/coop regardless.
 if [ -n "$credential" ] || [ -n "${CONTRACT_FRONT:-}${CONTRACT_STRICT:-}" ]; then order=(local)
 elif [ -n "${RCARGO_HOST:-}" ]; then order=("$RCARGO_HOST" local)
-else order=(gfew coop local); fi
+else order=("${remotes[@]}" local); fi
 log_phase wait
 if remote_only && [ -z "${CONTRACT_FRONT:-}${CONTRACT_STRICT:-}" ]; then
   # RCARGO_HOST=local is ignored here too: lanes may pin gfew or coop, never e14.
-  case ${RCARGO_HOST:-} in gfew|coop) order=("$RCARGO_HOST") ;; *) order=(gfew coop) ;; esac
+  case ${RCARGO_HOST:-} in gfew|coop) order=("$RCARGO_HOST") ;; *) order=("${remotes[@]}") ;; esac
   wait_remote "${order[@]}"
 else
   pick_host "${order[@]}"
