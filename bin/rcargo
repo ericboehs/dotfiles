@@ -8,9 +8,17 @@
 # Credential subcommands (login, logout, publish, owner, yank) always run locally and are refused
 # (exit 2) under RBUILD_REMOTE_ONLY: their tokens must never be sent to, or stored on, a remote host.
 # See bin/rbuild/remote.sh for what gfew and coop need set up to be usable as build hosts.
+# `rcargo test -p <crate> ...` runs as `cargo nextest run ...` (about twice as fast on this repo's
+# suites) when every argument has a nextest equivalent; see bin/rbuild/nextest.sh. RCARGO_NEXTEST=0
+# keeps plain cargo test.
 set -uo pipefail
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/rbuild
 source "$here/remote.sh"
+source "$here/nextest.sh"
+if [ "${RCARGO_NEXTEST:-1}" != 0 ] && to_nextest "$@"; then
+  echo "rcargo: running cargo ${NEXTEST[*]} (RCARGO_NEXTEST=0 for plain cargo test)" >&2
+  set -- "${NEXTEST[@]}"
+fi
 log_start rcargo "$@"
 root=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "rcargo: not in a git worktree" >&2; exit 2; }
 # Suffixed with a hash of the full path, not just basename($root): two worktrees with the same

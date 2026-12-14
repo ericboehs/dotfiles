@@ -421,6 +421,33 @@ SH
 
 # --- 8. prune_remote: RBUILD_PRUNE_DAYS=0/RBUILD_MIN_FREE_GB=0 no-op, oldest-first deletion that
 #        stops once space recovers, leading-zero days, and symlinks are never touched -----------
+# expect_nextest WANT ARGS...: to_nextest ARGS gives WANT ("-" means it must refuse).
+expect_nextest() {
+  local want=$1 got
+  shift
+  # shellcheck source=bin/rbuild/nextest.sh
+  source "$here/nextest.sh"
+  if to_nextest "$@"; then got=$(printf '%q ' "${NEXTEST[@]}"); got=${got% }; else got=-; fi
+  if [ "$got" = "$want" ]; then pass "rcargo $* -> $want"; else fail "rcargo $*: got [$got], want [$want]"; fi
+}
+
+test_to_nextest() {
+  expect_nextest 'nextest run --no-tests=warn -p botsun-front' test -p botsun-front
+  expect_nextest 'nextest run --no-tests=warn -p botsun-front --test it friend_' test -p botsun-front --test it friend_
+  expect_nextest 'nextest run --no-tests=warn -p botsun-front --lib admin::doctor --no-capture -j 1 -- --exact' \
+    test -p botsun-front --lib admin::doctor -- --nocapture --exact --test-threads=1
+  expect_nextest 'nextest run --no-tests=warn --package=x name\ with\ space' test --package=x 'name with space'
+  expect_nextest 'nextest run --no-tests=warn -p x -- --skip slow' test -p x -- --skip slow
+  expect_nextest - test --workspace
+  expect_nextest - test --workspace --no-run
+  expect_nextest - test -p x --doc
+  expect_nextest - test -p x --no-run
+  expect_nextest - test -p x -- --format json
+  expect_nextest - test -p
+  expect_nextest - build -p x
+  expect_nextest - clippy -p x -- -D warnings
+}
+
 test_prune_remote_edge_cases() {
   local work="$tmp/prune2" base="$tmp/prune2/home/tmp/rcargo" symlink_target="$tmp/prune2/elsewhere"
   mkdir -p "$base" "$work/stubs" "$symlink_target"
@@ -531,6 +558,8 @@ echo "prune_remote (bin/rbuild/remote.sh: age + free-space floor)"
 test_prune_remote
 echo "prune_remote edge cases (bin/rbuild/remote.sh: 0-day/0-GB no-op, oldest-first, leading-zero days, symlinks)"
 test_prune_remote_edge_cases
+echo "to_nextest (bin/rcargo: test -p runs as nextest only when every argument maps)"
+test_to_nextest
 
 if [ "$fails" -eq 0 ]; then
   echo "all checks passed (${sh_under_test}: $("$sh_under_test" -c 'echo "$BASH_VERSION"'))"
