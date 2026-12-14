@@ -9,10 +9,10 @@ t, tool, worktree, host, slot, wait, sync, run, total, rc, pid, lane, retry_time
 args = STDIN.read.force_encoding("UTF-8").scrub.split("\0", -1)
 args.pop
 # Omit the entire command for credential-bearing options, assignments, authenticated URLs and
-# bare tokens (GitHub, Slack, OpenAI-style, GitLab, AWS key ids).
+# bare tokens (GitHub, Slack, OpenAI-style, Stripe, GitLab, AWS key ids, JWTs, Google API keys).
 SENSITIVE = %r{
   \A\w+= | token | pass | secret | cred | auth | bearer | api[-_]?key | private[-_]?key |
-  ://[^/]*@ | \A(?:gh[pousr]_ | github_pat_ | xox[abpr]- | sk- | glpat- | AKIA)
+  ://[^/]*@ | \A(?:gh[pousr]_ | github_pat_ | xox[abepr]- | xapp- | sk- | [sr]k_(?:live|test)_ | glpat- | AKIA | ASIA | eyJ | AIza)
 }xi
 sensitive = args.include?("login") || args.any? { |arg| arg.match?(SENSITIVE) }
 args.select! { |arg| arg.end_with?(".rb") } if tool == "rtest"

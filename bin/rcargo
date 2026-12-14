@@ -16,8 +16,13 @@ here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/rbuild
 source "$here/remote.sh"
 source "$here/nextest.sh"
 if [ "${RCARGO_NEXTEST:-1}" != 0 ] && to_nextest "$@"; then
-  echo "rcargo: running cargo ${NEXTEST[*]} (RCARGO_NEXTEST=0 for plain cargo test)" >&2
-  set -- "${NEXTEST[@]}"
+  root_for_doctests=$(git rev-parse --show-toplevel 2>/dev/null)
+  if [ "$NEXTEST_TARGETED" = 0 ] && [ -n "$root_for_doctests" ] && has_doctests "$root_for_doctests"; then
+    echo "rcargo: the workspace has doctests, which nextest skips; running plain cargo test" >&2
+  else
+    echo "rcargo: running cargo ${NEXTEST[*]} (RCARGO_NEXTEST=0 for plain cargo test)" >&2
+    set -- "${NEXTEST[@]}"
+  fi
 fi
 log_start rcargo "$@"
 root=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "rcargo: not in a git worktree" >&2; exit 2; }

@@ -434,8 +434,9 @@ expect_nextest() {
 test_to_nextest() {
   expect_nextest 'nextest run --no-tests=warn -p botsun-front' test -p botsun-front
   expect_nextest 'nextest run --no-tests=warn -p botsun-front --test it friend_' test -p botsun-front --test it friend_
-  expect_nextest 'nextest run --no-tests=warn -p botsun-front --lib admin::doctor --no-capture -j 1 -- --exact' \
-    test -p botsun-front --lib admin::doctor -- --nocapture --exact --test-threads=1
+  expect_nextest 'nextest run --no-tests=warn -p botsun-front --lib admin::doctor --no-capture -j 1 -- --ignored' \
+    test -p botsun-front --lib admin::doctor -- --nocapture --ignored --test-threads=1
+  expect_nextest - test -p botsun-front --lib admin::doctor -- --exact
   expect_nextest 'nextest run --no-tests=warn --package=x name\ with\ space' test --package=x 'name with space'
   expect_nextest 'nextest run --no-tests=warn -p x -- --skip slow' test -p x -- --skip slow
   expect_nextest - test --workspace
@@ -446,6 +447,18 @@ test_to_nextest() {
   expect_nextest - test -p
   expect_nextest - build -p x
   expect_nextest - clippy -p x -- -D warnings
+  # NEXTEST_TARGETED tells rcargo whether cargo test would have run doctests.
+  source "$here/nextest.sh"
+  to_nextest test -p x && [ "$NEXTEST_TARGETED" = 0 ] && pass "untargeted test -p leaves NEXTEST_TARGETED=0" || fail "untargeted test -p: NEXTEST_TARGETED=$NEXTEST_TARGETED"
+  to_nextest test -p x --lib && [ "$NEXTEST_TARGETED" = 1 ] && pass "--lib sets NEXTEST_TARGETED=1" || fail "--lib: NEXTEST_TARGETED=$NEXTEST_TARGETED"
+  to_nextest test -p x --test=it && [ "$NEXTEST_TARGETED" = 1 ] && pass "--test=it sets NEXTEST_TARGETED=1" || fail "--test=it: NEXTEST_TARGETED=$NEXTEST_TARGETED"
+  # rcargo: an untargeted call in a workspace with doctests stays cargo test.
+  local ws=$tmp/doctest-ws
+  mkdir -p "$ws/rust/crates/x/src"
+  printf '/// ```\n/// assert!(true);\n/// ```\npub fn f() {}\n' > "$ws/rust/crates/x/src/lib.rs"
+  has_doctests "$ws" && pass "has_doctests finds a /// fence" || fail "has_doctests missed a /// fence"
+  printf 'pub fn f() {}\n' > "$ws/rust/crates/x/src/lib.rs"
+  has_doctests "$ws" && fail "has_doctests: no fence but found one" || pass "has_doctests: no fence"
 }
 
 test_prune_remote_edge_cases() {

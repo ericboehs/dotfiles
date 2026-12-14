@@ -65,7 +65,8 @@ logged_args() {
 [ "$(logged_args check --workspace)" = "check --workspace" ]
 for form in --auth --pass --passwd --credentials --creds Bearer --private-key --private_key \
   ghp_FAKE0000 github_pat_FAKE0000 xoxb-FAKE-0000 xoxa-FAKE-0000 xoxp-FAKE-0000 xoxr-FAKE-0000 \
-  sk-FAKE0000 glpat-FAKE0000 AKIAFAKE0000; do
+  sk-FAKE0000 glpat-FAKE0000 AKIAFAKE0000 xoxe-FAKE-0000 xapp-FAKE-0000 sk_live_FAKE0000 rk_test_FAKE0000 \
+  ASIAFAKE0000 eyJFAKE0000 AIzaFAKE0000; do
   [ "$(logged_args publish "$form" FAKE0000)" = "[redacted]" ] || { echo "not redacted: $form" >&2; exit 1; }
 done
 # Credential subcommands never reach a remote host, even pinned or with a free slot.
