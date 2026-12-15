@@ -206,32 +206,117 @@ remote_only() { [ -n "${RBUILD_REMOTE_ONLY:-}" ]; }
 # in its name from landing outside tmp/rcargo or splitting an rsync/ssh argument.
 name_ok() { case $1 in '') return 1 ;; *[!A-Za-z0-9._-]*) return 1 ;; *) return 0 ;; esac; }
 
+# rbuild_name_excluded PATH: true if PATH (relative, no leading ./) matches one of sync_to's
+# name-based exclusions (the same secrets/build-junk this script keeps off the remote at any
+# depth) -- used so a project's own .rbuild-include can't smuggle one of these back onto the list.
+rbuild_name_excluded() {
+  case $1 in
+    *.pem | *.key) return 0 ;;
+  esac
+  case "/$1/" in
+    */target/* | */node_modules/* | */tmp/* | */.wrangler/*) return 0 ;;
+  esac
+  case ${1##*/} in
+    .env* | .dev.vars | .wrangler) return 0 ;;
+  esac
+  return 1
+}
+
+# read_rbuild_include ROOT: NUL-prints each line of ROOT/.rbuild-include that names an existing
+# plain relative path under ROOT (no leading '/', no '..' component, not itself one of sync_to's
+# name-based exclusions). '#' starts a comment (rest of the line, inline or whole-line); blank
+# lines are skipped. Lets a project list specific gitignored-but-required files (botsun's
+# web/public/render/vendor/mermaid.js, read by a test that silently skips without it -- see the
+# nightly review) without this script having to special-case that project's build output by name.
+read_rbuild_include() {
+  local root=$1 line
+  [ -f "$root/.rbuild-include" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%%#*}
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [ -n "$line" ] || continue
+    case $line in
+      /* | *..*) continue ;;
+    esac
+    rbuild_name_excluded "$line" && continue
+    [ -f "$root/$line" ] || continue
+    printf '%s\0' "$line"
+  done < "$root/.rbuild-include"
+}
+
+# rbuild_include_list ROOT FILELIST OUT: reads NUL-separated relative paths from FILELIST (git
+# ls-files -z output, plus read_rbuild_include's lines) and writes rsync --include-from patterns to
+# OUT: each existing path's parent directories (as "/dir/", so rsync's recursion is allowed to
+# reach it) and then the path itself (as "/path"). A path that doesn't exist under ROOT (git still
+# has it in the index after an unstaged local delete or rename -- the old code's reason for
+# rsync's --ignore-missing-args) is skipped outright: real rsync traversal would just never find
+# it in the source tree anyway, but leaving it out keeps this list (and what it's tested against)
+# an honest match for what actually gets synced.
+# Used with `rsync -a --delete --delete-excluded --include-from=OUT --exclude='*'`, which -- unlike
+# --files-from -- actually deletes destination entries that no longer match: a file deleted or
+# renamed locally, or a name this script excludes (.env*, *.pem, an old project's .wrangler/
+# shipped before this filtering existed) that still exists on the remote host from an earlier
+# sync, is removed on the next sync instead of lingering under ~/tmp/rcargo forever. Verified with
+# a local-to-local rsync in /tmp (no network-free dry-run covers --delete-excluded against a real
+# second tree): sync, then delete a source file and also plant an excluded-only file straight in
+# the destination, re-sync -> both gone from the dest, a file that stays in the list is kept.
+rbuild_include_list() {
+  local root=$1 filelist=$2 out=$3 path rest seg prefix
+  : > "$out"
+  while IFS= read -r -d '' path; do
+    [ -n "$path" ] || continue
+    [ -e "$root/$path" ] || continue
+    rest=$path prefix=
+    while [ "${rest#*/}" != "$rest" ]; do
+      seg=${rest%%/*}
+      prefix=${prefix:+$prefix/}$seg
+      printf '/%s/\n' "$prefix" >> "$out"
+      rest=${rest#*/}
+    done
+    printf '/%s\n' "$path" >> "$out"
+  done < "$filelist"
+}
+
 sync_to() {
-  local host=$1 root=$2 name=$3 filelist rc
+  local host=$1 root=$2 name=$3 filelist include_list rc
   name_ok "$name" || { echo "rbuild: refusing to sync: worktree dir name '$name' isn't safe for a remote path" >&2; return 1; }
   "${SSH[@]}" "$host" "mkdir -p \"tmp/rcargo/$name\"" || return 1
+  # git ls-files lists a submodule as a single gitlink path, not its contents; without
+  # --recurse-submodules (which only works with -c, not -o) rsync then creates an empty dir on the
+  # remote host instead of shipping what's inside. Warn rather than silently ship an empty tree.
+  [ -f "$root/.gitmodules" ] &&
+    echo "rbuild: $root has submodules; sync_to does not sync submodule contents (see bin/rbuild/remote.sh sync_to)" >&2
   # Prefer sending exactly what git tracks, plus untracked-but-not-ignored files: a project's own
   # .gitignore (target/, node_modules/, its own secrets) then keeps that off the remote host
   # without this script guessing every secret-shaped filename a project might add later. The
-  # ':!...' pathspecs are a second net for the handful of secret-shaped names worth excluding even
-  # if a project forgot to gitignore them: rsync's own --exclude is a no-op against paths named
-  # explicitly via --files-from, so this has to be filtered out of the list itself, not as rsync
-  # options (verified: rsync still sent a --exclude'd path when it was also in --files-from).
-  # --ignore-missing-args covers a file git still has in the index after an unstaged local
-  # delete (otherwise rsync exits 23 for a path that no longer exists on disk).
+  # ':(exclude,glob)**/...' pathspecs are a second net for the handful of secret-shaped names worth
+  # excluding even if a project forgot to gitignore them, applied at any depth (a plain ':!.env*'
+  # only matches the repo root -- 'relay/.env' would pass straight through); '**/' matches zero or
+  # more directories, so it still catches a root-level hit too.
   # Falls back to a plain tree copy (with the same names as rsync --exclude flags, since there's
-  # no file list to filter them out of) if git can't produce a list here (no .git, e.g.).
+  # no file list to filter them out of) if git can't produce a list here (no .git, e.g.); rsync's
+  # own --exclude is not anchored to the root by default, so that one *does* already apply at any
+  # depth without the glob pathspec dance.
   filelist=$(mktemp) || return 1
   if (cd "$root" && git ls-files -co --exclude-standard -z -- . \
-        ':!target' ':!target/**' ':!tmp' ':!tmp/**' ':!node_modules' ':!node_modules/**' \
         ':!ios/build' ':!ios/build/**' ':!.bundle' ':!.bundle/**' \
-        ':!.env*' ':!.dev.vars' ':!.wrangler' ':!.wrangler/**' ':!*.pem' ':!*.key' \
+        ':(exclude,glob)**/target' ':(exclude,glob)**/target/**' \
+        ':(exclude,glob)**/node_modules' ':(exclude,glob)**/node_modules/**' \
+        ':(exclude,glob)**/tmp' ':(exclude,glob)**/tmp/**' \
+        ':(exclude,glob)**/.env*' ':(exclude,glob)**/.dev.vars' \
+        ':(exclude,glob)**/.wrangler' ':(exclude,glob)**/.wrangler/**' \
+        ':(exclude,glob)**/*.pem' ':(exclude,glob)**/*.key' \
         > "$filelist" 2>/dev/null) && [ -s "$filelist" ]; then
-    rsync -e "${SSH[*]}" -a --delete --files-from="$filelist" -0 --ignore-missing-args \
+    read_rbuild_include "$root" >> "$filelist"
+    include_list=$(mktemp) || { rm -f "$filelist"; return 1; }
+    rbuild_include_list "$root" "$filelist" "$include_list"
+    rsync -e "${SSH[*]}" -a --delete --delete-excluded --include-from="$include_list" --exclude='*' \
       "$root/" "$host:tmp/rcargo/$name/"
     rc=$?
+    rm -f "$include_list"
   else
-    rsync -e "${SSH[*]}" -a --delete --exclude target --exclude .git --exclude tmp --exclude node_modules \
+    rsync -e "${SSH[*]}" -a --delete --delete-excluded --exclude target --exclude .git --exclude tmp --exclude node_modules \
       --exclude ios/build --exclude .bundle --exclude '.env*' --exclude .dev.vars --exclude .wrangler \
       --exclude '*.pem' --exclude '*.key' "$root/" "$host:tmp/rcargo/$name/"
     rc=$?

@@ -558,6 +558,184 @@ SH
   fi
 }
 
+# --- 9. sync_to: a locally deleted/renamed file, and a name-excluded file an earlier sync already
+#        shipped, both vanish from the remote tree on the next sync -----------------------------
+# A real (not stubbed) local-to-local rsync transport: sync_to's "${SSH[@]}" calls become a plain
+# `sh -c CMD` (or, for rsync's own -e invocation, an exec of its --server argv) rooted at a fake
+# $HOME instead of a real remote host. This is the P2 fix itself under test (rsync --delete is a
+# no-op against --files-from; --include-from/--delete-excluded is not) -- a stub that just records
+# "rsync was called with --delete" would still pass with the old, broken flags.
+test_sync_to_delete() {
+  local work="$tmp/sync_delete" repo fakehome dest
+  repo="$work/repo"; fakehome="$work/fakehome"
+  mkdir -p "$repo/sub" "$work/stubs" "$fakehome"
+  (cd "$repo" && git init -q && git config user.email t@t.example && git config user.name t)
+  echo root > "$repo/keep.txt"
+  echo nested > "$repo/sub/keep2.txt"
+  echo gone > "$repo/to_delete.txt"
+  (cd "$repo" && git add -A)
+  rm "$repo/to_delete.txt" # locally deleted, still in git's index (an unstaged delete)
+
+  cat > "$work/stubs/ssh" <<SH
+#!/bin/bash
+shift
+[ "\$1" = true ] && exit 0
+cd "$fakehome" || exit 1
+if [ \$# -eq 1 ]; then exec /bin/sh -c "\$1"; else exec "\$@"; fi
+SH
+  chmod +x "$work/stubs/ssh"
+  dest="$fakehome/tmp/rcargo/sync1"
+
+  (
+    source "$here/remote.sh"
+    # shellcheck disable=SC2034 # read via remote.sh's "${SSH[@]}" after sourcing, not by name here
+    SSH=("$work/stubs/ssh")
+    sync_to fakehost "$repo" sync1
+  )
+  if [ -f "$dest/keep.txt" ] && [ -f "$dest/sub/keep2.txt" ]; then
+    pass "sync_to delete: first sync shipped the tracked files"
+  else
+    fail "sync_to delete: first sync missing tracked files ($(find "$dest" 2>/dev/null))"
+  fi
+  if [ ! -e "$dest/to_delete.txt" ]; then
+    pass "sync_to delete: a file git still indexes after an unstaged local delete never reaches the remote tree"
+  else
+    fail "sync_to delete: the locally deleted file was synced anyway"
+  fi
+
+  # A file an earlier (buggy, --files-from-based) sync already shipped, now name-excluded: plant it
+  # straight on the "remote" side, as if that earlier sync had put it there.
+  mkdir -p "$dest/sub"
+  echo leftover > "$dest/leftover.pem"
+  echo leftoverenv > "$dest/sub/.env"
+
+  mv "$repo/keep.txt" "$repo/renamed.txt"
+  (cd "$repo" && git add -A)
+  (
+    source "$here/remote.sh"
+    # shellcheck disable=SC2034 # read via remote.sh's "${SSH[@]}" after sourcing, not by name here
+    SSH=("$work/stubs/ssh")
+    sync_to fakehost "$repo" sync1
+  )
+  if [ -f "$dest/renamed.txt" ] && [ ! -e "$dest/keep.txt" ]; then
+    pass "sync_to delete: a locally renamed file replaces the old name on the remote tree"
+  else
+    fail "sync_to delete: rename didn't take (renamed.txt present: $([ -f "$dest/renamed.txt" ] && echo yes || echo no), old keep.txt gone: $([ -e "$dest/keep.txt" ] && echo no || echo yes))"
+  fi
+  if [ ! -e "$dest/leftover.pem" ] && [ ! -e "$dest/sub/.env" ]; then
+    pass "sync_to delete: name-excluded leftovers already on the remote tree from an earlier sync are removed"
+  else
+    fail "sync_to delete: excluded leftovers were not cleaned up (leftover.pem gone: $([ -e "$dest/leftover.pem" ] && echo no || echo yes), sub/.env gone: $([ -e "$dest/sub/.env" ] && echo no || echo yes))"
+  fi
+}
+
+# --- 10. sync_to: the name-based excludes (.env*, *.pem, ...) apply at any depth, a locally
+#         deleted file never reaches the file list, and an existing, listed .rbuild-include entry
+#         is appended to it (itself still subject to those same excludes, and never an absolute or
+#         '..'-escaping path) -------------------------------------------------------------------
+test_sync_to_filelist() {
+  local work="$tmp/sync_filelist" repo
+  repo="$work/repo"
+  mkdir -p "$repo/sub/deep" "$repo/generated" "$work/stubs"
+  (cd "$repo" && git init -q && git config user.email t@t.example && git config user.name t)
+  echo root > "$repo/keep.txt"
+  echo nested > "$repo/sub/keep2.txt"
+  echo secretenv > "$repo/sub/.env"
+  echo secretpem > "$repo/sub/deep/secret.pem"
+  echo gone > "$repo/to_delete.txt"
+  echo vendor > "$repo/generated/vendor.js"
+  cat > "$repo/.rbuild-include" <<'EOF'
+# a generated asset read by a test but gitignored, so git ls-files never lists it on its own
+generated/vendor.js
+# still subject to the name-based excludes even though it's explicitly listed here
+sub/.env
+# rejected outright: absolute, and path-traversal
+/etc/passwd
+../escape
+# skipped: doesn't exist under the repo root
+nonexistent.txt
+EOF
+  (cd "$repo" && git add -A)
+  rm "$repo/to_delete.txt" # locally deleted, still in git's index (an unstaged delete)
+
+  cat > "$work/stubs/ssh" <<'SH'
+#!/bin/bash
+shift
+[ "$1" = true ] && exit 0
+exit 0
+SH
+  # Reads its own work dir from $SYNC_TEST_WORK (exported below) at run time, so this heredoc can
+  # stay single-quoted (no premature $-expansion of $@/$a by test.sh while writing the stub out).
+  cat > "$work/stubs/rsync" <<'SH'
+#!/bin/bash
+: > "$SYNC_TEST_WORK/rsync.argv"
+for a in "$@"; do printf '%s\n' "$a" >> "$SYNC_TEST_WORK/rsync.argv"; done
+for a in "$@"; do
+  case $a in
+    --include-from=*) cp "${a#--include-from=}" "$SYNC_TEST_WORK/rsync.include" ;;
+  esac
+done
+exit 0
+SH
+  chmod +x "$work/stubs/ssh" "$work/stubs/rsync"
+
+  (
+    source "$here/remote.sh"
+    # shellcheck disable=SC2034 # read via remote.sh's "${SSH[@]}" after sourcing, not by name here
+    SSH=("$work/stubs/ssh")
+    # shellcheck disable=SC2031 # intentional: scoped to this subshell only, so sync_to's own
+    # `rsync` call (not just "${SSH[@]}") finds the stub too, without touching the outer PATH
+    PATH="$work/stubs:$PATH"
+    export SYNC_TEST_WORK="$work"
+    sync_to fakehost "$repo" sync2
+  )
+
+  if [ -s "$work/rsync.argv" ] && grep -qxF -- '--delete-excluded' "$work/rsync.argv"; then
+    pass "sync_to filelist: rsync invoked with --delete-excluded"
+  else
+    fail "sync_to filelist: --delete-excluded missing from rsync argv: $(cat "$work/rsync.argv" 2>/dev/null)"
+  fi
+  if grep -qF -- '--include-from=' "$work/rsync.argv" 2>/dev/null && ! grep -qF -- '--files-from=' "$work/rsync.argv" 2>/dev/null; then
+    pass "sync_to filelist: uses --include-from, not the old no-op --files-from"
+  else
+    fail "sync_to filelist: wrong file-selection flag: $(cat "$work/rsync.argv" 2>/dev/null)"
+  fi
+  if [ -f "$work/rsync.include" ]; then
+    if grep -qxF '/keep.txt' "$work/rsync.include" && grep -qxF '/sub/keep2.txt' "$work/rsync.include"; then
+      pass "sync_to filelist: tracked files (root and nested) are in the include list"
+    else
+      fail "sync_to filelist: tracked files missing from the include list: $(cat "$work/rsync.include")"
+    fi
+    if grep -qxF '/generated/vendor.js' "$work/rsync.include"; then
+      pass "sync_to filelist: .rbuild-include's existing, listed file is appended"
+    else
+      fail "sync_to filelist: .rbuild-include's file never made it into the include list: $(cat "$work/rsync.include")"
+    fi
+    if grep -qxF '/sub/.env' "$work/rsync.include"; then
+      fail "sync_to filelist: .rbuild-include smuggled a name-excluded path into the include list"
+    else
+      pass "sync_to filelist: a name-excluded .rbuild-include entry is still dropped"
+    fi
+    if grep -qxF '/etc/passwd' "$work/rsync.include" || grep -qF 'escape' "$work/rsync.include"; then
+      fail "sync_to filelist: .rbuild-include's absolute/'..' path wasn't rejected: $(cat "$work/rsync.include")"
+    else
+      pass "sync_to filelist: .rbuild-include rejects an absolute path and a '..' path"
+    fi
+    if grep -qF '.env' "$work/rsync.include" || grep -qxF '/sub/deep/secret.pem' "$work/rsync.include"; then
+      fail "sync_to filelist: a nested secret-shaped name leaked into the include list: $(cat "$work/rsync.include")"
+    else
+      pass "sync_to filelist: a nested .env and a nested *.pem are excluded at depth"
+    fi
+    if grep -qxF '/to_delete.txt' "$work/rsync.include"; then
+      fail "sync_to filelist: a file deleted locally (still in git's index) is still in the include list"
+    else
+      pass "sync_to filelist: a file deleted locally (still in git's index) is not in the include list"
+    fi
+  else
+    fail "sync_to filelist: stub rsync never saw --include-from (argv: $(cat "$work/rsync.argv" 2>/dev/null))"
+  fi
+}
+
 echo "quoting (bin/rcargo, bin/rtest: two shell levels)"
 test_quoting
 echo "0-runs condition (bin/rtest: a normal failure must reach the failed-class rerun)"
@@ -576,6 +754,10 @@ echo "prune_remote (bin/rbuild/remote.sh: age + free-space floor)"
 test_prune_remote
 echo "prune_remote edge cases (bin/rbuild/remote.sh: 0-day/0-GB no-op, oldest-first, leading-zero days, symlinks)"
 test_prune_remote_edge_cases
+echo "sync_to delete (bin/rbuild/remote.sh: a deleted/renamed file and a pre-existing excluded file both vanish on sync)"
+test_sync_to_delete
+echo "sync_to filelist (bin/rbuild/remote.sh: name-based excludes at any depth, a deleted file, .rbuild-include)"
+test_sync_to_filelist
 echo "to_nextest (bin/rcargo: test -p runs as nextest only when every argument maps)"
 test_to_nextest
 
