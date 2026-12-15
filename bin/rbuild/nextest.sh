@@ -52,7 +52,11 @@ to_nextest() {
 }
 
 # has_doctests ROOT: whether any .rs file under ROOT/rust (outside target/) has a /// or //! code
-# fence, i.e. a doctest that plain cargo test would run and nextest would not.
+# fence, or a doc = include_str!(...) attribute (which pulls in a file's content as the doc
+# comment -- e.g. #![doc = include_str!("README.md")] -- and so may itself contain a code fence
+# cargo test would run as a doctest), i.e. a doctest that plain cargo test would run and nextest
+# would not.
 has_doctests() {
-  grep -rqE --include='*.rs' --exclude-dir=target '^[[:space:]]*//[/!].*```' "$1/rust" 2>/dev/null
+  grep -rqE --include='*.rs' --exclude-dir=target \
+    -e '^[[:space:]]*//[/!].*```' -e 'doc[[:space:]]*=[[:space:]]*include_str!' "$1/rust" 2>/dev/null
 }

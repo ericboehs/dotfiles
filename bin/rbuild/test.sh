@@ -459,6 +459,11 @@ test_to_nextest() {
   has_doctests "$ws" && pass "has_doctests finds a /// fence" || fail "has_doctests missed a /// fence"
   printf 'pub fn f() {}\n' > "$ws/rust/crates/x/src/lib.rs"
   has_doctests "$ws" && fail "has_doctests: no fence but found one" || pass "has_doctests: no fence"
+  # #![doc = include_str!(...)] pulls in a file (e.g. README.md) as the crate's doc comment: the
+  # included file may itself have a fence cargo test would run as a doctest, so this counts too
+  # even though there's no literal /// or //! fence in the .rs file itself.
+  printf '#![doc = include_str!("../../../README.md")]\npub fn f() {}\n' > "$ws/rust/crates/x/src/lib.rs"
+  has_doctests "$ws" && pass "has_doctests finds a doc = include_str! attribute" || fail "has_doctests missed a doc = include_str! attribute"
 }
 
 test_prune_remote_edge_cases() {

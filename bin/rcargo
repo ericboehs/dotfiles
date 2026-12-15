@@ -20,7 +20,16 @@ if [ "${RCARGO_NEXTEST:-1}" != 0 ] && to_nextest "$@"; then
   if [ "$NEXTEST_TARGETED" = 0 ] && [ -n "$root_for_doctests" ] && has_doctests "$root_for_doctests"; then
     echo "rcargo: the workspace has doctests, which nextest skips; running plain cargo test" >&2
   else
-    echo "rcargo: running cargo ${NEXTEST[*]} (RCARGO_NEXTEST=0 for plain cargo test)" >&2
+    # Mirrors log.rb's SENSITIVE check: a test filter argument can itself look like a credential
+    # (e.g. a Slack/GitHub token pasted into `cargo test owner::ghp_FAKE`), and that must not land
+    # unredacted on stderr (agent transcripts, CI logs) even though this line never reaches
+    # rbuild.jsonl itself.
+    if printf '%s\n' "${NEXTEST[*]}" |
+      grep -qiE 'token|pass|secret|cred|auth|bearer|api[-_]?key|private[-_]?key|://[^/]*@|login|(^|[=:[:space:],-])(gh[pousr]_|github_pat_|xox[a-z]-|xapp-|sk-|[sr]k_(live|test)_|glpat-|AKIA|ASIA|eyJ|AIza)'; then
+      echo "rcargo: running cargo nextest (args omitted, look credential-shaped; RCARGO_NEXTEST=0 for plain cargo test)" >&2
+    else
+      echo "rcargo: running cargo ${NEXTEST[*]} (RCARGO_NEXTEST=0 for plain cargo test)" >&2
+    fi
     set -- "${NEXTEST[@]}"
   fi
 fi
