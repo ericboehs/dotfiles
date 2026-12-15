@@ -90,6 +90,10 @@ exit "${REMOTE_RC:-0}"
 SH
   cat > "$work/stubs/rsync" <<'SH'
 #!/bin/bash
+# sync_to's rsync_bin check runs "$RSYNC" --version before ever touching real files; answer with
+# a 3.x banner so that check passes and the stub (set via RBUILD_RSYNC below) keeps standing in
+# for a real rsync instead of this host's own real Homebrew rsync taking over.
+[ "${1:-}" = --version ] && { printf 'rsync  version 3.2.7  protocol version 31\n'; exit 0; }
 exit 0
 SH
   chmod +x "$work/stubs/ssh" "$work/stubs/rsync"
@@ -116,7 +120,7 @@ test_rtest_normal_failure_reruns() {
   out="$work/out"; err="$work/err"
   (
     cd "$work/repo" || exit 99
-    export HOME="$work/home" PATH="$work/stubs:$PATH"
+    export HOME="$work/home" PATH="$work/stubs:$PATH" RBUILD_RSYNC="$work/stubs/rsync"
     export RBUILD_REMOTE_ONLY=1 RTEST_HOST=gfew
     export SSH_LOG="$work/ssh.log" LOCAL_LOG="$work/local.log" LOCAL_RC=0
     # rc 1 with a real "N runs..." summary (N > 0): botsun's bin/test exits 1 on any failing
@@ -163,7 +167,7 @@ end
 RB
   (
     cd "$work/repo" || exit 99
-    export HOME="$work/home" PATH="$work/stubs:$PATH"
+    export HOME="$work/home" PATH="$work/stubs:$PATH" RBUILD_RSYNC="$work/stubs/rsync"
     export RBUILD_REMOTE_ONLY=1 RTEST_HOST=gfew
     export SSH_LOG="$work/ssh.log" LOCAL_LOG="$work/local.log" LOCAL_RC=0
     export REMOTE_RC=1 REMOTE_OUT=$'FooBarTest#test_a:\nCargoHelperTest#test_b:\n5 runs, 5 assertions, 2 failures, 0 errors\n'
@@ -206,7 +210,7 @@ test_rtest_absolute_path() {
   abspath="$root/bin/test"
   (
     cd "$work/repo" || exit 99
-    export HOME="$work/home" PATH="$work/stubs:$PATH"
+    export HOME="$work/home" PATH="$work/stubs:$PATH" RBUILD_RSYNC="$work/stubs/rsync"
     export RTEST_HOST=gfew
     export SSH_LOG="$work/ssh.log"
     export REMOTE_RC=0 REMOTE_OUT=$'3 runs, 3 assertions, 0 failures, 0 errors\n'
@@ -698,10 +702,64 @@ SH
   fi
 }
 
+# --- 9b-fallback. sync_to: the protect filters also hold up in the fallback (no .git) branch,
+#         which uses its own plain --exclude flags instead of --include-from/--delete-excluded
+#         against a file list -- test_sync_to_protect above only ever exercises the git-list call
+#         (this is the P3-4 fix) -----------------------------------------------------------------
+test_sync_to_protect_fallback() {
+  local work="$tmp/sync_protect_fallback" repo fakehome dest
+  repo="$work/repo"; fakehome="$work/fakehome"
+  mkdir -p "$repo" "$work/stubs" "$fakehome"
+  # No `git init`: sync_to's `git ls-files` call fails here (no .git), so this exercises the
+  # plain-tree-copy fallback branch and its own protect_filters usage.
+  echo root > "$repo/keep.txt"
+
+  cat > "$work/stubs/ssh" <<SH
+#!/bin/bash
+shift
+[ "\$1" = true ] && exit 0
+cd "$fakehome" || exit 1
+if [ \$# -eq 1 ]; then exec /bin/sh -c "\$1"; else exec "\$@"; fi
+SH
+  chmod +x "$work/stubs/ssh"
+  dest="$fakehome/tmp/rcargo/sync5"
+
+  (
+    source "$here/remote.sh"
+    # shellcheck disable=SC2034 # read via remote.sh's "${SSH[@]}" after sourcing, not by name here
+    SSH=("$work/stubs/ssh")
+    sync_to fakehost "$repo" sync5
+  )
+  if [ -f "$dest/keep.txt" ]; then
+    pass "sync_to protect (fallback): first sync (no .git) shipped the tracked file"
+  else
+    fail "sync_to protect (fallback): first sync missing keep.txt ($(find "$dest" 2>/dev/null))"
+  fi
+
+  # Plant remote-only build state as if an earlier sync+build had already left it behind, same as
+  # test_sync_to_protect does for the git-list branch.
+  mkdir -p "$dest/rust/target"
+  echo cached > "$dest/rust/target/x"
+
+  (
+    source "$here/remote.sh"
+    # shellcheck disable=SC2034 # read via remote.sh's "${SSH[@]}" after sourcing, not by name here
+    SSH=("$work/stubs/ssh")
+    sync_to fakehost "$repo" sync5
+  )
+  if [ -f "$dest/rust/target/x" ]; then
+    pass "sync_to protect (fallback): rust/target survives --delete-excluded with no .git present"
+  else
+    fail "sync_to protect (fallback): rust/target was deleted in the no-.git fallback branch"
+  fi
+}
+
 # --- 9c. sync_to: tracked filenames with rsync-wildcard characters ('x[1].txt', 'f*') are shipped
 #         by exact name, a gitignored sibling ('fz') that an unescaped 'f*' would also match is
-#         not, and a tracked filename containing a literal newline survives the NUL-terminated
-#         include list (this is the P2 fix) ------------------------------------------------------
+#         not, a tracked filename containing a literal backslash and none of *, ?, [ is shipped
+#         and matched literally rather than as a dead escape sequence, and a tracked filename
+#         containing a literal newline survives the NUL-terminated include list (this is the P2
+#         fix) --------------------------------------------------------------------------------
 test_sync_to_escaping() {
   local work="$tmp/sync_escaping" repo fakehome dest nl_name nl_ok
   repo="$work/repo"; fakehome="$work/fakehome"
@@ -711,6 +769,10 @@ test_sync_to_escaping() {
   printf 'star\n' > "$repo/f*"
   printf 'plain\n' > "$repo/fz"
   printf 'fz\n' > "$repo/.gitignore"
+  # A literal backslash with none of *, ? or [ : rsync only treats a pattern as a wildcard (and so
+  # only reads a backslash in it as an escape character) once one of those three is present, so
+  # this name must be sent unescaped and still matched literally (this is the P3 fix).
+  printf 'backslash\n' > "$repo/a\\b.txt"
   nl_ok=1
   nl_name=$'weird\nname.txt'
   printf 'newline\n' > "$repo/$nl_name" 2>/dev/null || nl_ok=0
@@ -747,6 +809,11 @@ SH
     pass "sync_to escaping: the gitignored sibling 'fz' was not swept in by an unescaped 'f*' wildcard"
   else
     fail "sync_to escaping: 'fz' leaked onto the remote tree even though it's gitignored and never in the include list"
+  fi
+  if [ -f "$dest/a\\b.txt" ] && [ "$(cat "$dest/a\\b.txt" 2>/dev/null)" = backslash ]; then
+    pass "sync_to escaping: a tracked 'a\\b.txt' (literal backslash, no *, ?, or [) is shipped and matched literally, not as an escape-sequence that never matches"
+  else
+    fail "sync_to escaping: 'a\\b.txt' was not shipped correctly ($(find "$dest" -maxdepth 1 2>/dev/null))"
   fi
   if [ "$nl_ok" = 1 ]; then
     if [ -f "$dest/$nl_name" ] && [ "$(cat "$dest/$nl_name" 2>/dev/null)" = newline ]; then
@@ -807,6 +874,10 @@ SH
   # stay single-quoted (no premature $-expansion of $@/$a by test.sh while writing the stub out).
   cat > "$work/stubs/rsync" <<'SH'
 #!/bin/bash
+# sync_to's rsync_bin check ("$RSYNC" --version) runs before the real sync call below; answer it
+# with a 3.x banner and don't let it clobber rsync.argv (truncated fresh on every other call) so
+# the real sync call's own argv/include-from capture below is untouched.
+[ "${1:-}" = --version ] && { printf 'rsync  version 3.2.7  protocol version 31\n'; exit 0; }
 : > "$SYNC_TEST_WORK/rsync.argv"
 for a in "$@"; do printf '%s\n' "$a" >> "$SYNC_TEST_WORK/rsync.argv"; done
 for a in "$@"; do
@@ -822,9 +893,11 @@ SH
     source "$here/remote.sh"
     # shellcheck disable=SC2034 # read via remote.sh's "${SSH[@]}" after sourcing, not by name here
     SSH=("$work/stubs/ssh")
-    # shellcheck disable=SC2031 # intentional: scoped to this subshell only, so sync_to's own
-    # `rsync` call (not just "${SSH[@]}") finds the stub too, without touching the outer PATH
+    # shellcheck disable=SC2031 # intentional: scoped to this subshell only, so RBUILD_RSYNC/PATH
+    # point sync_to's own rsync_bin choice (not just "${SSH[@]}") at the stub too, without
+    # touching the outer PATH
     PATH="$work/stubs:$PATH"
+    RBUILD_RSYNC="$work/stubs/rsync"
     export SYNC_TEST_WORK="$work"
     sync_to fakehost "$repo" sync2
   )
@@ -958,6 +1031,8 @@ echo "sync_to delete (bin/rbuild/remote.sh: a deleted/renamed file and a pre-exi
 test_sync_to_delete
 echo "sync_to protect (bin/rbuild/remote.sh: rust/target, cc-tmp, tmp and the marker survive --delete-excluded; a stale file still goes)"
 test_sync_to_protect
+echo "sync_to protect fallback (bin/rbuild/remote.sh: the no-.git plain-tree-copy branch protects rust/target too)"
+test_sync_to_protect_fallback
 echo "sync_to escaping (bin/rbuild/remote.sh: wildcard-named files shipped by exact name, a gitignored sibling isn't, a newline-named file survives)"
 test_sync_to_escaping
 echo "sync_to filelist (bin/rbuild/remote.sh: name-based excludes at any depth, a deleted file, .rbuild-include)"

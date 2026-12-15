@@ -14,6 +14,12 @@ printf '#!/bin/bash\necho cargo-output\nexit 42\n' > "$tmp/cargo"
 printf '#!/bin/bash\nexit 1\n' > "$tmp/ssh"
 cp "$tmp/ssh" "$tmp/rsync"
 chmod +x "$tmp/"{heavy,cargo,ssh,rsync}
+# Pin sync_to's rsync choice to this stub explicitly: without it, sync_to's own rsync_bin would
+# prefer a real Homebrew rsync over this dummy (it's just as executable as the real thing), and a
+# real rsync -e-ing the plain "exit 0" ssh stub below talks real rsync protocol over a transport
+# that never answers -- "connection unexpectedly closed" -- instead of this test's own intended,
+# simple sync failure.
+export RBUILD_RSYNC="$tmp/rsync"
 export RCARGO_HOST=local
 arg=$'a"b\\c\n\t\001'
 rc=0

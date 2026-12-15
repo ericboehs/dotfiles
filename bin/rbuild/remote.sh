@@ -262,18 +262,27 @@ read_rbuild_include() {
 # or 'f*' is matched by name instead of as a glob -- without this, '[1]' is a one-character bracket
 # class (so the pattern silently stops matching the real file) and a bare '*'/'?' matches more than
 # the one path it came from (an include pattern for tracked 'f*' then also pulls in a sibling 'fz'
-# that was never in the list at all, gitignored secrets included). Backslash is escaped first so
-# escaping the others doesn't double up on a backslash this step itself just inserted. Sets a
+# that was never in the list at all, gitignored secrets included). The backslash itself is only
+# escaped when STR also contains one of *, ? or [ : rsync only treats a pattern as a wildcard (and
+# so only ever looks at a backslash as an escape character within it) once one of those three
+# shows up, so a plain 'a\b.txt' with none of them is compared to the filesystem literally -- an
+# escaped 'a\\b.txt' would instead be read as looking for the file 'a\b.txt', which doesn't
+# exist, and the real one would never match. When escaping does apply, backslash is escaped first
+# so escaping the others doesn't double up on a backslash this step itself just inserted. Sets a
 # global instead of `printf`-ing a return value through $(...): a path ending in a literal newline
 # (rbuild_include_list below writes with --from0, which is NUL- not newline-terminated, precisely
 # so such a path survives intact) would have that trailing newline silently stripped by command
 # substitution.
 rsync_pattern_escape() {
   local s=$1
-  s=${s//\\/\\\\}
-  s=${s//\*/\\*}
-  s=${s//\?/\\?}
-  s=${s//\[/\\[}
+  case $s in
+    *'*'* | *'?'* | *'['*)
+      s=${s//\\/\\\\}
+      s=${s//\*/\\*}
+      s=${s//\?/\\?}
+      s=${s//\[/\\[}
+      ;;
+  esac
   RSYNC_ESCAPED=$s
 }
 
@@ -320,8 +329,31 @@ rbuild_include_list() {
 }
 
 sync_to() {
-  local host=$1 root=$2 name=$3 filelist include_list rc
+  local host=$1 root=$2 name=$3 filelist include_list rc RSYNC rsync_version
   name_ok "$name" || { echo "rbuild: refusing to sync: worktree dir name '$name' isn't safe for a remote path" >&2; return 1; }
+  # RBUILD_RSYNC picks the client explicitly (also how bin/rbuild/test.sh points this at a stub);
+  # otherwise prefer Homebrew's rsync over whatever plain `rsync` resolves to on PATH -- macOS
+  # ships /usr/bin/rsync as openrsync, a BSD rewrite that only claims protocol 29 ("2.6.9
+  # compatible") and lacks --from0 and --filter, both required below. Fail fast, with one line on
+  # stderr, rather than let a 2.6.9-compatible client silently ignore the 'P' protect rules or
+  # choke on --from0 -- either shows up later only as a confusing partial sync or a wiped remote
+  # build cache.
+  RSYNC=${RBUILD_RSYNC:-}
+  if [ -z "$RSYNC" ]; then
+    if [ -x /opt/homebrew/bin/rsync ]; then
+      RSYNC=/opt/homebrew/bin/rsync
+    else
+      RSYNC=rsync
+    fi
+  fi
+  rsync_version=$("$RSYNC" --version 2>&1)
+  case $rsync_version in
+    *'version 3.'*) ;;
+    *)
+      echo "rbuild: rsync client '$RSYNC' is not rsync 3.x (got: $(printf '%s' "$rsync_version" | head -1)); set RBUILD_RSYNC=/path/to/rsync-3.x" >&2
+      return 1
+      ;;
+  esac
   "${SSH[@]}" "$host" "mkdir -p \"tmp/rcargo/$name\"" || return 1
   # git ls-files lists a submodule as a single gitlink path, not its contents; without
   # --recurse-submodules (which only works with -c, not -o) rsync then creates an empty dir on the
@@ -352,9 +384,19 @@ sync_to() {
   # isn't in the include list; it never adds that entry to what's sent, so none of this state ever
   # leaves the remote host. Order matters: a 'P' rule has to be read before the include/exclude
   # rule it's meant to outrank, which is why these come first in both rsync invocations.
+  # 'P log/' and 'P coverage/' are anchored ('/log/', '/coverage/'): unanchored, they'd protect
+  # (from --delete-excluded) every */log/ and */coverage/ directory in the tree, including ones a
+  # project tracks in git -- a tracked file deleted locally under any nested log/ or coverage/
+  # would then never be removed from the remote on the next sync. Only this worktree's own
+  # root-level log/ and coverage/ (botsun's Ruby test output) are remote-only build state worth
+  # protecting. 'P tmp/' is left unanchored (matches at any depth), unlike those two: a nested
+  # web/tmp or rust/tmp on the remote is exactly as much remote-only build state as the root tmp/
+  # -- see sync_to's own ':(exclude,glob)**/tmp' and the fallback branch's unanchored
+  # '--exclude tmp', both of which already exclude a nested tmp/ from what's sent, same as tmp/
+  # itself.
   local protect_filters=(
-    --filter='P /rust/target/' --filter='P target/' --filter='P /cc-tmp/' --filter='P /tmp/' \
-    --filter='P log/' --filter='P coverage/' --filter='P node_modules/' \
+    --filter='P /rust/target/' --filter='P target/' --filter='P /cc-tmp/' --filter='P tmp/' \
+    --filter='P /log/' --filter='P /coverage/' --filter='P node_modules/' \
     --filter='P /ios/build/' --filter='P .bundle/' --filter='P /.rbuild-active'
   )
   filelist=$(mktemp) || return 1
@@ -375,13 +417,13 @@ sync_to() {
     # parses that option, using whichever line-vs-NUL splitting mode is in effect *at that point*
     # on the command line -- --from0 arriving after --include-from is too late and the whole file
     # is read as a single newline-free "line" instead.
-    rsync -e "${SSH[*]}" -a --delete --delete-excluded "${protect_filters[@]}" \
+    "$RSYNC" -e "${SSH[*]}" -a --delete --delete-excluded "${protect_filters[@]}" \
       --from0 --include-from="$include_list" --exclude='*' \
       "$root/" "$host:tmp/rcargo/$name/"
     rc=$?
     rm -f "$include_list"
   else
-    rsync -e "${SSH[*]}" -a --delete --delete-excluded "${protect_filters[@]}" \
+    "$RSYNC" -e "${SSH[*]}" -a --delete --delete-excluded "${protect_filters[@]}" \
       --exclude target --exclude .git --exclude tmp --exclude node_modules \
       --exclude ios/build --exclude .bundle --exclude '.env*' --exclude .dev.vars --exclude .wrangler \
       --exclude '*.pem' --exclude '*.key' "$root/" "$host:tmp/rcargo/$name/"
