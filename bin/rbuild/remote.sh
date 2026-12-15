@@ -16,7 +16,13 @@ esac
 # ServerAlive*: without these, a sleeping gfew or a dropped network leaves ssh hanging instead of
 # erroring out, holding the slot forever (the remote cargo/test process, now orphaned, keeps
 # running too — reaping that is a separate, not-cheap problem).
-SSH=(ssh -o ClearAllForwardings=yes -o ConnectTimeout=5 -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
+# ClearAllForwardings doesn't cover agent forwarding or SendEnv. -a is belt-and-suspenders with
+# ForwardAgent=no (same effect, different spelling); SendEnv=-* clears any SendEnv patterns a
+# host's own ssh_config set (e.g. distro defaults forwarding LANG/LC_*) before this repo's env
+# ever reaches remote_env's allowlist. Confirmed `ssh -G` accepts the option on this OpenSSH
+# (10.5p1) without a config error; it's a no-op, not a parse failure, on hosts with nothing to
+# clear.
+SSH=(ssh -a -o ForwardAgent=no -o 'SendEnv=-*' -o ClearAllForwardings=yes -o ConnectTimeout=5 -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
 mkdir -p "$LOCKS"
 
 # Use bash 3.2's SECONDS for elapsed time. Close the active phase even on early exit.
@@ -201,11 +207,37 @@ remote_only() { [ -n "${RBUILD_REMOTE_ONLY:-}" ]; }
 name_ok() { case $1 in '') return 1 ;; *[!A-Za-z0-9._-]*) return 1 ;; *) return 0 ;; esac; }
 
 sync_to() {
-  local host=$1 root=$2 name=$3
+  local host=$1 root=$2 name=$3 filelist rc
   name_ok "$name" || { echo "rbuild: refusing to sync: worktree dir name '$name' isn't safe for a remote path" >&2; return 1; }
   "${SSH[@]}" "$host" "mkdir -p \"tmp/rcargo/$name\"" || return 1
-  rsync -e "${SSH[*]}" -a --delete --exclude target --exclude .git --exclude tmp --exclude node_modules --exclude ios/build \
-    --exclude .bundle "$root/" "$host:tmp/rcargo/$name/" || return 1
+  # Prefer sending exactly what git tracks, plus untracked-but-not-ignored files: a project's own
+  # .gitignore (target/, node_modules/, its own secrets) then keeps that off the remote host
+  # without this script guessing every secret-shaped filename a project might add later. The
+  # ':!...' pathspecs are a second net for the handful of secret-shaped names worth excluding even
+  # if a project forgot to gitignore them: rsync's own --exclude is a no-op against paths named
+  # explicitly via --files-from, so this has to be filtered out of the list itself, not as rsync
+  # options (verified: rsync still sent a --exclude'd path when it was also in --files-from).
+  # --ignore-missing-args covers a file git still has in the index after an unstaged local
+  # delete (otherwise rsync exits 23 for a path that no longer exists on disk).
+  # Falls back to a plain tree copy (with the same names as rsync --exclude flags, since there's
+  # no file list to filter them out of) if git can't produce a list here (no .git, e.g.).
+  filelist=$(mktemp) || return 1
+  if (cd "$root" && git ls-files -co --exclude-standard -z -- . \
+        ':!target' ':!target/**' ':!tmp' ':!tmp/**' ':!node_modules' ':!node_modules/**' \
+        ':!ios/build' ':!ios/build/**' ':!.bundle' ':!.bundle/**' \
+        ':!.env*' ':!.dev.vars' ':!.wrangler' ':!.wrangler/**' ':!*.pem' ':!*.key' \
+        > "$filelist" 2>/dev/null) && [ -s "$filelist" ]; then
+    rsync -e "${SSH[*]}" -a --delete --files-from="$filelist" -0 --ignore-missing-args \
+      "$root/" "$host:tmp/rcargo/$name/"
+    rc=$?
+  else
+    rsync -e "${SSH[*]}" -a --delete --exclude target --exclude .git --exclude tmp --exclude node_modules \
+      --exclude ios/build --exclude .bundle --exclude '.env*' --exclude .dev.vars --exclude .wrangler \
+      --exclude '*.pem' --exclude '*.key' "$root/" "$host:tmp/rcargo/$name/"
+    rc=$?
+  fi
+  rm -f "$filelist"
+  [ "$rc" -eq 0 ] || return 1
   # rsync -a preserves the *source's* mtimes: a worktree with no local changes since the last sync
   # leaves this dir's own mtime (and every unchanged file under it) exactly where it was, so a
   # concurrent prune_remote on another slot (keyed off mtime) would otherwise see it as idle even
