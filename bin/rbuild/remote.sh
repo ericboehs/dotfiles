@@ -223,11 +223,16 @@ rbuild_name_excluded() {
 }
 
 # read_rbuild_include ROOT: NUL-prints each line of ROOT/.rbuild-include that names an existing
-# plain relative path under ROOT (no leading '/', no '..' component, not itself one of sync_to's
-# name-based exclusions). '#' starts a comment (rest of the line, inline or whole-line); blank
-# lines are skipped. Lets a project list specific gitignored-but-required files (botsun's
-# web/public/render/vendor/mermaid.js, read by a test that silently skips without it -- see the
-# nightly review) without this script having to special-case that project's build output by name.
+# plain relative path under ROOT (no leading '/', no '..' *path component* -- 'a..b' is a legal
+# filename and is let through; only an actual '..' segment, anywhere in the path, is rejected --
+# not itself one of sync_to's name-based exclusions). A leading './' is stripped first: left in
+# place, '-f'/'-e' still resolve it against $root just fine, but the include list we build from it
+# later always prints paths as '/path', so an unstripped './x' would be written as the never-
+# matching '/./x' and silently vanish from what rsync actually ships. '#' starts a comment (rest
+# of the line, inline or whole-line); blank lines are skipped. Lets a project list specific
+# gitignored-but-required files (botsun's web/public/render/vendor/mermaid.js, read by a test that
+# silently skips without it -- see the nightly review) without this script having to special-case
+# that project's build output by name.
 read_rbuild_include() {
   local root=$1 line
   [ -f "$root/.rbuild-include" ] || return 0
@@ -237,7 +242,14 @@ read_rbuild_include() {
     line="${line%"${line##*[![:space:]]}"}"
     [ -n "$line" ] || continue
     case $line in
-      /* | *..*) continue ;;
+      ./*) line=${line#./} ;;
+    esac
+    [ -n "$line" ] || continue
+    case $line in
+      /*) continue ;;
+    esac
+    case "/$line/" in
+      */../*) continue ;;
     esac
     rbuild_name_excluded "$line" && continue
     [ -f "$root/$line" ] || continue
@@ -245,22 +257,49 @@ read_rbuild_include() {
   done < "$root/.rbuild-include"
 }
 
+# rsync_pattern_escape STR: sets $RSYNC_ESCAPED to STR with the characters rsync's include/exclude
+# patterns treat as wildcards (\, *, ?, [) backslash-escaped, so a literal filename like 'x[1].txt'
+# or 'f*' is matched by name instead of as a glob -- without this, '[1]' is a one-character bracket
+# class (so the pattern silently stops matching the real file) and a bare '*'/'?' matches more than
+# the one path it came from (an include pattern for tracked 'f*' then also pulls in a sibling 'fz'
+# that was never in the list at all, gitignored secrets included). Backslash is escaped first so
+# escaping the others doesn't double up on a backslash this step itself just inserted. Sets a
+# global instead of `printf`-ing a return value through $(...): a path ending in a literal newline
+# (rbuild_include_list below writes with --from0, which is NUL- not newline-terminated, precisely
+# so such a path survives intact) would have that trailing newline silently stripped by command
+# substitution.
+rsync_pattern_escape() {
+  local s=$1
+  s=${s//\\/\\\\}
+  s=${s//\*/\\*}
+  s=${s//\?/\\?}
+  s=${s//\[/\\[}
+  RSYNC_ESCAPED=$s
+}
+
 # rbuild_include_list ROOT FILELIST OUT: reads NUL-separated relative paths from FILELIST (git
-# ls-files -z output, plus read_rbuild_include's lines) and writes rsync --include-from patterns to
-# OUT: each existing path's parent directories (as "/dir/", so rsync's recursion is allowed to
-# reach it) and then the path itself (as "/path"). A path that doesn't exist under ROOT (git still
-# has it in the index after an unstaged local delete or rename -- the old code's reason for
-# rsync's --ignore-missing-args) is skipped outright: real rsync traversal would just never find
-# it in the source tree anyway, but leaving it out keeps this list (and what it's tested against)
-# an honest match for what actually gets synced.
-# Used with `rsync -a --delete --delete-excluded --include-from=OUT --exclude='*'`, which -- unlike
-# --files-from -- actually deletes destination entries that no longer match: a file deleted or
-# renamed locally, or a name this script excludes (.env*, *.pem, an old project's .wrangler/
-# shipped before this filtering existed) that still exists on the remote host from an earlier
-# sync, is removed on the next sync instead of lingering under ~/tmp/rcargo forever. Verified with
-# a local-to-local rsync in /tmp (no network-free dry-run covers --delete-excluded against a real
-# second tree): sync, then delete a source file and also plant an excluded-only file straight in
-# the destination, re-sync -> both gone from the dest, a file that stays in the list is kept.
+# ls-files -z output, plus read_rbuild_include's lines) and writes NUL-terminated rsync
+# --include-from patterns (for use with --from0) to OUT: each existing path's parent directories
+# (as "/dir/", so rsync's recursion is allowed to reach it) and then the path itself (as "/path"),
+# each pattern escaped by rsync_pattern_escape. NUL (not newline) termination matters here for the
+# same reason -z/-d '' is used everywhere else in this file: a tracked path containing a literal
+# newline would otherwise split across two lines in OUT, corrupting both that pattern and the one
+# after it. A path that doesn't exist under ROOT (git still has it in the index after an unstaged
+# local delete or rename -- the old code's reason for rsync's --ignore-missing-args) is skipped
+# outright: real rsync traversal would just never find it in the source tree anyway, but leaving
+# it out keeps this list (and what it's tested against) an honest match for what actually gets
+# synced.
+# Used with `rsync -a --delete --delete-excluded --include-from=OUT --from0 --exclude='*'`, which
+# -- unlike --files-from -- actually deletes destination entries that no longer match: a file
+# deleted or renamed locally, or a name this script excludes (.env*, *.pem, an old project's
+# .wrangler/ shipped before this filtering existed) that still exists on the remote host from an
+# earlier sync, is removed on the next sync instead of lingering under ~/tmp/rcargo forever.
+# Verified with a local-to-local rsync in /tmp (no network-free dry-run covers --delete-excluded
+# against a real second tree): sync, then delete a source file and also plant an excluded-only
+# file straight in the destination, re-sync -> both gone from the dest, a file that stays in the
+# list is kept. Remote-only build state (rust/target, cc-tmp, tmp, the .rbuild-active marker --
+# see sync_to's --filter='P ...' rules) survives the same --delete-excluded because those rules
+# are matched, and protect the entry, before this include list is ever consulted.
 rbuild_include_list() {
   local root=$1 filelist=$2 out=$3 path rest seg prefix
   : > "$out"
@@ -271,10 +310,12 @@ rbuild_include_list() {
     while [ "${rest#*/}" != "$rest" ]; do
       seg=${rest%%/*}
       prefix=${prefix:+$prefix/}$seg
-      printf '/%s/\n' "$prefix" >> "$out"
+      rsync_pattern_escape "$prefix"
+      printf '/%s/\0' "$RSYNC_ESCAPED" >> "$out"
       rest=${rest#*/}
     done
-    printf '/%s\n' "$path" >> "$out"
+    rsync_pattern_escape "$path"
+    printf '/%s\0' "$RSYNC_ESCAPED" >> "$out"
   done < "$filelist"
 }
 
@@ -298,9 +339,28 @@ sync_to() {
   # no file list to filter them out of) if git can't produce a list here (no .git, e.g.); rsync's
   # own --exclude is not anchored to the root by default, so that one *does* already apply at any
   # depth without the glob pathspec dance.
+  #
+  # protect_filters: rsync 'P' (protect) filter rules, read before --include-from/--exclude in
+  # both rsync calls below. --delete-excluded deletes, on the remote side, anything that doesn't
+  # match what's being sent -- which, with no CARGO_TARGET_DIR set anywhere, includes rust/target/
+  # (cargo builds straight into the synced tree; see rcargo and cargo-env.sh), coop's cc-tmp/ (its
+  # TMPDIR, set by remote_env), this worktree's own tmp/ (remote_env routes coop's TMPDIR under it;
+  # botsun's own Ruby tests also write log/ and coverage/ here), a project's node_modules/, the iOS
+  # and Bundler build output this script otherwise excludes from what it *sends*, and the
+  # .rbuild-active marker sync_to itself touches below (prune_remote reads its mtime on the next
+  # run). A protect rule only stops --delete-excluded from removing a *destination* entry that
+  # isn't in the include list; it never adds that entry to what's sent, so none of this state ever
+  # leaves the remote host. Order matters: a 'P' rule has to be read before the include/exclude
+  # rule it's meant to outrank, which is why these come first in both rsync invocations.
+  local protect_filters=(
+    --filter='P /rust/target/' --filter='P target/' --filter='P /cc-tmp/' --filter='P /tmp/' \
+    --filter='P log/' --filter='P coverage/' --filter='P node_modules/' \
+    --filter='P /ios/build/' --filter='P .bundle/' --filter='P /.rbuild-active'
+  )
   filelist=$(mktemp) || return 1
   if (cd "$root" && git ls-files -co --exclude-standard -z -- . \
-        ':!ios/build' ':!ios/build/**' ':!.bundle' ':!.bundle/**' \
+        ':(exclude,glob)**/ios/build' ':(exclude,glob)**/ios/build/**' \
+        ':(exclude,glob)**/.bundle' ':(exclude,glob)**/.bundle/**' \
         ':(exclude,glob)**/target' ':(exclude,glob)**/target/**' \
         ':(exclude,glob)**/node_modules' ':(exclude,glob)**/node_modules/**' \
         ':(exclude,glob)**/tmp' ':(exclude,glob)**/tmp/**' \
@@ -311,12 +371,18 @@ sync_to() {
     read_rbuild_include "$root" >> "$filelist"
     include_list=$(mktemp) || { rm -f "$filelist"; return 1; }
     rbuild_include_list "$root" "$filelist" "$include_list"
-    rsync -e "${SSH[*]}" -a --delete --delete-excluded --include-from="$include_list" --exclude='*' \
+    # --from0 must precede --include-from: rsync reads a *-from file's contents as soon as it
+    # parses that option, using whichever line-vs-NUL splitting mode is in effect *at that point*
+    # on the command line -- --from0 arriving after --include-from is too late and the whole file
+    # is read as a single newline-free "line" instead.
+    rsync -e "${SSH[*]}" -a --delete --delete-excluded "${protect_filters[@]}" \
+      --from0 --include-from="$include_list" --exclude='*' \
       "$root/" "$host:tmp/rcargo/$name/"
     rc=$?
     rm -f "$include_list"
   else
-    rsync -e "${SSH[*]}" -a --delete --delete-excluded --exclude target --exclude .git --exclude tmp --exclude node_modules \
+    rsync -e "${SSH[*]}" -a --delete --delete-excluded "${protect_filters[@]}" \
+      --exclude target --exclude .git --exclude tmp --exclude node_modules \
       --exclude ios/build --exclude .bundle --exclude '.env*' --exclude .dev.vars --exclude .wrangler \
       --exclude '*.pem' --exclude '*.key' "$root/" "$host:tmp/rcargo/$name/"
     rc=$?

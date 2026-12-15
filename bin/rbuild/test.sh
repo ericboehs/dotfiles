@@ -629,21 +629,156 @@ SH
   fi
 }
 
-# --- 10. sync_to: the name-based excludes (.env*, *.pem, ...) apply at any depth, a locally
-#         deleted file never reaches the file list, and an existing, listed .rbuild-include entry
-#         is appended to it (itself still subject to those same excludes, and never an absolute or
-#         '..'-escaping path) -------------------------------------------------------------------
+# --- 9b. sync_to: rsync's 'P' (protect) filters keep remote-only build state (rust/target,
+#         cc-tmp, tmp, the .rbuild-active marker) alive across --delete-excluded, while a stale
+#         tracked-then-deleted source file is still removed (this is the P1 fix) ----------------
+# Same real local-to-local rsync transport as test_sync_to_delete. Plants files the way an actual
+# remote build would -- cargo writing into rust/target/ because no CARGO_TARGET_DIR is set, coop's
+# TMPDIR-routed cc-tmp/, remote_env's own tmp/ -- directly in the destination (as if a prior sync
+# and build had already put them there), then re-syncs and checks they're untouched. The marker is
+# given distinguishing content first: sync_to always touches it after a successful sync regardless
+# of whether rsync protected it, so a bare existence check would pass even if rsync had deleted and
+# recreated it empty; checking the content survived rules that out.
+test_sync_to_protect() {
+  local work="$tmp/sync_protect" repo fakehome dest
+  repo="$work/repo"; fakehome="$work/fakehome"
+  mkdir -p "$repo" "$work/stubs" "$fakehome"
+  (cd "$repo" && git init -q && git config user.email t@t.example && git config user.name t)
+  echo root > "$repo/keep.txt"
+  echo stale > "$repo/stale.txt"
+  (cd "$repo" && git add -A)
+
+  cat > "$work/stubs/ssh" <<SH
+#!/bin/bash
+shift
+[ "\$1" = true ] && exit 0
+cd "$fakehome" || exit 1
+if [ \$# -eq 1 ]; then exec /bin/sh -c "\$1"; else exec "\$@"; fi
+SH
+  chmod +x "$work/stubs/ssh"
+  dest="$fakehome/tmp/rcargo/sync3"
+
+  (
+    source "$here/remote.sh"
+    # shellcheck disable=SC2034 # read via remote.sh's "${SSH[@]}" after sourcing, not by name here
+    SSH=("$work/stubs/ssh")
+    sync_to fakehost "$repo" sync3
+  )
+
+  # Plant remote-only build state as if an earlier sync+build had already left it behind, plus a
+  # distinguishing canary in the marker sync_to itself just touched (see comment above).
+  mkdir -p "$dest/rust/target" "$dest/cc-tmp" "$dest/tmp"
+  echo cached > "$dest/rust/target/x"
+  echo cached > "$dest/cc-tmp/x"
+  echo cached > "$dest/tmp/x"
+  echo canary > "$dest/.rbuild-active"
+
+  rm "$repo/stale.txt" # locally deleted, still in git's index (an unstaged delete)
+  (
+    source "$here/remote.sh"
+    # shellcheck disable=SC2034 # read via remote.sh's "${SSH[@]}" after sourcing, not by name here
+    SSH=("$work/stubs/ssh")
+    sync_to fakehost "$repo" sync3
+  )
+
+  if [ -f "$dest/rust/target/x" ] && [ -f "$dest/cc-tmp/x" ] && [ -f "$dest/tmp/x" ]; then
+    pass "sync_to protect: remote-only build state (rust/target, cc-tmp, tmp) survives --delete-excluded"
+  else
+    fail "sync_to protect: remote-only build state was deleted (target: $([ -f "$dest/rust/target/x" ] && echo ok || echo gone), cc-tmp: $([ -f "$dest/cc-tmp/x" ] && echo ok || echo gone), tmp: $([ -f "$dest/tmp/x" ] && echo ok || echo gone))"
+  fi
+  if [ -f "$dest/.rbuild-active" ] && [ "$(cat "$dest/.rbuild-active" 2>/dev/null)" = canary ]; then
+    pass "sync_to protect: the .rbuild-active marker survives --delete-excluded (not deleted-then-recreated empty)"
+  else
+    fail "sync_to protect: the .rbuild-active marker was deleted (content: $(cat "$dest/.rbuild-active" 2>/dev/null))"
+  fi
+  if [ ! -e "$dest/stale.txt" ]; then
+    pass "sync_to protect: a stale tracked-then-deleted source file is still removed"
+  else
+    fail "sync_to protect: stale.txt should have been deleted but wasn't"
+  fi
+}
+
+# --- 9c. sync_to: tracked filenames with rsync-wildcard characters ('x[1].txt', 'f*') are shipped
+#         by exact name, a gitignored sibling ('fz') that an unescaped 'f*' would also match is
+#         not, and a tracked filename containing a literal newline survives the NUL-terminated
+#         include list (this is the P2 fix) ------------------------------------------------------
+test_sync_to_escaping() {
+  local work="$tmp/sync_escaping" repo fakehome dest nl_name nl_ok
+  repo="$work/repo"; fakehome="$work/fakehome"
+  mkdir -p "$repo" "$work/stubs" "$fakehome"
+  (cd "$repo" && git init -q && git config user.email t@t.example && git config user.name t)
+  printf 'bracket\n' > "$repo/x[1].txt"
+  printf 'star\n' > "$repo/f*"
+  printf 'plain\n' > "$repo/fz"
+  printf 'fz\n' > "$repo/.gitignore"
+  nl_ok=1
+  nl_name=$'weird\nname.txt'
+  printf 'newline\n' > "$repo/$nl_name" 2>/dev/null || nl_ok=0
+  (cd "$repo" && git add -A)
+
+  cat > "$work/stubs/ssh" <<SH
+#!/bin/bash
+shift
+[ "\$1" = true ] && exit 0
+cd "$fakehome" || exit 1
+if [ \$# -eq 1 ]; then exec /bin/sh -c "\$1"; else exec "\$@"; fi
+SH
+  chmod +x "$work/stubs/ssh"
+  dest="$fakehome/tmp/rcargo/sync4"
+
+  (
+    source "$here/remote.sh"
+    # shellcheck disable=SC2034 # read via remote.sh's "${SSH[@]}" after sourcing, not by name here
+    SSH=("$work/stubs/ssh")
+    sync_to fakehost "$repo" sync4
+  )
+
+  if [ -f "$dest/x[1].txt" ] && [ "$(cat "$dest/x[1].txt" 2>/dev/null)" = bracket ]; then
+    pass "sync_to escaping: a tracked 'x[1].txt' (bracket char class) is shipped and matched by exact name"
+  else
+    fail "sync_to escaping: 'x[1].txt' was not shipped correctly ($(find "$dest" -maxdepth 1 2>/dev/null))"
+  fi
+  if [ -f "$dest/f*" ] && [ "$(cat "$dest/f*" 2>/dev/null)" = star ]; then
+    pass "sync_to escaping: a tracked 'f*' (literal asterisk) is shipped and matched by exact name"
+  else
+    fail "sync_to escaping: 'f*' was not shipped correctly ($(find "$dest" -maxdepth 1 2>/dev/null))"
+  fi
+  if [ ! -e "$dest/fz" ]; then
+    pass "sync_to escaping: the gitignored sibling 'fz' was not swept in by an unescaped 'f*' wildcard"
+  else
+    fail "sync_to escaping: 'fz' leaked onto the remote tree even though it's gitignored and never in the include list"
+  fi
+  if [ "$nl_ok" = 1 ]; then
+    if [ -f "$dest/$nl_name" ] && [ "$(cat "$dest/$nl_name" 2>/dev/null)" = newline ]; then
+      pass "sync_to escaping: a tracked filename containing a literal newline survives the NUL-terminated include list"
+    else
+      fail "sync_to escaping: the newline-named file did not survive sync ($(find "$dest" 2>/dev/null))"
+    fi
+  else
+    pass "sync_to escaping: newline-in-filename unsupported on this filesystem, skipped"
+  fi
+}
+
+# --- 10. sync_to: the name-based excludes (.env*, *.pem, ...) apply at any depth, nested ios/build
+#         and .bundle directories are excluded no matter how deep, a locally deleted file never
+#         reaches the file list, and an existing, listed .rbuild-include entry is appended to it
+#         (itself still subject to those same excludes, and never an absolute or '..'-escaping
+#         path) ------------------------------------------------------------------------------
 test_sync_to_filelist() {
-  local work="$tmp/sync_filelist" repo
+  local work="$tmp/sync_filelist" repo from0_line incfrom_line
   repo="$work/repo"
-  mkdir -p "$repo/sub/deep" "$repo/generated" "$work/stubs"
+  mkdir -p "$repo/sub/deep" "$repo/generated" "$repo/nested/ios/build" "$repo/vendor/.bundle" "$work/stubs"
   (cd "$repo" && git init -q && git config user.email t@t.example && git config user.name t)
   echo root > "$repo/keep.txt"
   echo nested > "$repo/sub/keep2.txt"
   echo secretenv > "$repo/sub/.env"
+  echo deepenv > "$repo/sub/deep/.env"
   echo secretpem > "$repo/sub/deep/secret.pem"
   echo gone > "$repo/to_delete.txt"
   echo vendor > "$repo/generated/vendor.js"
+  echo dotdotname > "$repo/sub/a..b.txt"
+  echo nestedbuild > "$repo/nested/ios/build/output.o"
+  echo bundleconfig > "$repo/vendor/.bundle/config"
   cat > "$repo/.rbuild-include" <<'EOF'
 # a generated asset read by a test but gitignored, so git ls-files never lists it on its own
 generated/vendor.js
@@ -654,6 +789,10 @@ sub/.env
 ../escape
 # skipped: doesn't exist under the repo root
 nonexistent.txt
+# a '..' *substring* that isn't its own path component is a legitimate filename, not rejected
+sub/a..b.txt
+# a leading './' is normalised, not treated as a distinct (and therefore silently dropped) path
+./sub/keep2.txt
 EOF
   (cd "$repo" && git add -A)
   rm "$repo/to_delete.txt" # locally deleted, still in git's index (an unstaged delete)
@@ -700,39 +839,100 @@ SH
   else
     fail "sync_to filelist: wrong file-selection flag: $(cat "$work/rsync.argv" 2>/dev/null)"
   fi
-  if [ -f "$work/rsync.include" ]; then
-    if grep -qxF '/keep.txt' "$work/rsync.include" && grep -qxF '/sub/keep2.txt' "$work/rsync.include"; then
+  from0_line=$(grep -nxF -- '--from0' "$work/rsync.argv" 2>/dev/null | head -1 | cut -d: -f1)
+  incfrom_line=$(grep -n -- '^--include-from=' "$work/rsync.argv" 2>/dev/null | head -1 | cut -d: -f1)
+  if [ -n "$from0_line" ] && [ -n "$incfrom_line" ] && [ "$from0_line" -lt "$incfrom_line" ]; then
+    pass "sync_to filelist: --from0 precedes --include-from (rsync reads a *-from file using whichever splitting mode is in effect when it parses that option)"
+  else
+    fail "sync_to filelist: --from0 (line ${from0_line:-missing}) must come before --include-from (line ${incfrom_line:-missing}) on rsync's argv"
+  fi
+  # The stub above copies the raw (NUL-terminated, --from0) include file as-is; convert it to one
+  # path per line here so the assertions below can keep using ordinary line-oriented grep.
+  [ -f "$work/rsync.include" ] && tr '\0' '\n' < "$work/rsync.include" > "$work/rsync.include.lines"
+  if [ -f "$work/rsync.include.lines" ]; then
+    if grep -qxF '/keep.txt' "$work/rsync.include.lines" && grep -qxF '/sub/keep2.txt' "$work/rsync.include.lines"; then
       pass "sync_to filelist: tracked files (root and nested) are in the include list"
     else
-      fail "sync_to filelist: tracked files missing from the include list: $(cat "$work/rsync.include")"
+      fail "sync_to filelist: tracked files missing from the include list: $(cat "$work/rsync.include.lines")"
     fi
-    if grep -qxF '/generated/vendor.js' "$work/rsync.include"; then
+    if grep -qxF '/generated/vendor.js' "$work/rsync.include.lines"; then
       pass "sync_to filelist: .rbuild-include's existing, listed file is appended"
     else
-      fail "sync_to filelist: .rbuild-include's file never made it into the include list: $(cat "$work/rsync.include")"
+      fail "sync_to filelist: .rbuild-include's file never made it into the include list: $(cat "$work/rsync.include.lines")"
     fi
-    if grep -qxF '/sub/.env' "$work/rsync.include"; then
+    if grep -qxF '/sub/.env' "$work/rsync.include.lines"; then
       fail "sync_to filelist: .rbuild-include smuggled a name-excluded path into the include list"
     else
       pass "sync_to filelist: a name-excluded .rbuild-include entry is still dropped"
     fi
-    if grep -qxF '/etc/passwd' "$work/rsync.include" || grep -qF 'escape' "$work/rsync.include"; then
-      fail "sync_to filelist: .rbuild-include's absolute/'..' path wasn't rejected: $(cat "$work/rsync.include")"
+    if grep -qxF '/etc/passwd' "$work/rsync.include.lines" || grep -qF 'escape' "$work/rsync.include.lines"; then
+      fail "sync_to filelist: .rbuild-include's absolute/'..' path wasn't rejected: $(cat "$work/rsync.include.lines")"
     else
       pass "sync_to filelist: .rbuild-include rejects an absolute path and a '..' path"
     fi
-    if grep -qF '.env' "$work/rsync.include" || grep -qxF '/sub/deep/secret.pem' "$work/rsync.include"; then
-      fail "sync_to filelist: a nested secret-shaped name leaked into the include list: $(cat "$work/rsync.include")"
+    if grep -qxF '/sub/a..b.txt' "$work/rsync.include.lines"; then
+      pass "sync_to filelist: .rbuild-include allows a '..' *substring* that isn't its own path component (a..b)"
     else
-      pass "sync_to filelist: a nested .env and a nested *.pem are excluded at depth"
+      fail "sync_to filelist: .rbuild-include wrongly rejected the legitimate name 'sub/a..b.txt': $(cat "$work/rsync.include.lines")"
     fi
-    if grep -qxF '/to_delete.txt' "$work/rsync.include"; then
+    if grep -qF '/./' "$work/rsync.include.lines"; then
+      fail "sync_to filelist: .rbuild-include's leading './' wasn't normalised, leaking a literal '/./' pattern: $(cat "$work/rsync.include.lines")"
+    else
+      pass "sync_to filelist: .rbuild-include's leading './' is normalised, not silently dropped"
+    fi
+    if grep -qF '.env' "$work/rsync.include.lines" || grep -qxF '/sub/deep/secret.pem' "$work/rsync.include.lines"; then
+      fail "sync_to filelist: a nested secret-shaped name leaked into the include list: $(cat "$work/rsync.include.lines")"
+    else
+      pass "sync_to filelist: a nested .env (two levels deep) and a nested *.pem are excluded at depth"
+    fi
+    if grep -qF 'ios/build' "$work/rsync.include.lines" || grep -qF '.bundle' "$work/rsync.include.lines"; then
+      fail "sync_to filelist: a nested ios/build or .bundle path leaked into the include list: $(cat "$work/rsync.include.lines")"
+    else
+      pass "sync_to filelist: nested ios/build and .bundle directories are excluded at any depth (glob pathspec), not just at the repo root"
+    fi
+    if grep -qxF '/to_delete.txt' "$work/rsync.include.lines"; then
       fail "sync_to filelist: a file deleted locally (still in git's index) is still in the include list"
     else
       pass "sync_to filelist: a file deleted locally (still in git's index) is not in the include list"
     fi
   else
     fail "sync_to filelist: stub rsync never saw --include-from (argv: $(cat "$work/rsync.argv" 2>/dev/null))"
+  fi
+}
+
+# --- 11. read_rbuild_include: only a real '..' path component is rejected (an "a..b"-style
+#         substring is a legitimate filename and is let through), and a leading './' is normalised
+#         rather than silently producing a dead '/./path' entry downstream -----------------------
+test_read_rbuild_include_validation() {
+  local root="$tmp/rbuild_include_validate" out
+  mkdir -p "$root/sub"
+  : > "$root/keep.txt"
+  : > "$root/sub/a..b.txt"
+  : > "$root/sub/keep2.txt"
+  : > "$root/escape2" # reachable only via the rejected 'sub/../escape2'
+  : > "$(dirname "$root")/escape" # reachable only via the rejected '../escape'
+  cat > "$root/.rbuild-include" <<'EOF'
+sub/a..b.txt
+./sub/keep2.txt
+../escape
+sub/../escape2
+..
+EOF
+  out=$(read_rbuild_include "$root" | tr '\0' '\n')
+  if printf '%s\n' "$out" | grep -qxF 'sub/a..b.txt'; then
+    pass "read_rbuild_include: a legitimate 'a..b'-style name (not a '..' path component) is allowed"
+  else
+    fail "read_rbuild_include: wrongly rejected the legitimate name 'sub/a..b.txt' (got: $out)"
+  fi
+  if printf '%s\n' "$out" | grep -qxF 'sub/keep2.txt'; then
+    pass "read_rbuild_include: a leading './' is normalised to a plain relative path"
+  else
+    fail "read_rbuild_include: './sub/keep2.txt' didn't normalise to 'sub/keep2.txt' (got: $out)"
+  fi
+  if printf '%s\n' "$out" | grep -q '\.\./\|/\.\.$'; then
+    fail "read_rbuild_include: a real '..' path component (../escape, sub/../escape2, ..) was not rejected (got: $out)"
+  else
+    pass "read_rbuild_include: a real '..' path component, anywhere in the path, is rejected"
   fi
 }
 
@@ -756,8 +956,14 @@ echo "prune_remote edge cases (bin/rbuild/remote.sh: 0-day/0-GB no-op, oldest-fi
 test_prune_remote_edge_cases
 echo "sync_to delete (bin/rbuild/remote.sh: a deleted/renamed file and a pre-existing excluded file both vanish on sync)"
 test_sync_to_delete
+echo "sync_to protect (bin/rbuild/remote.sh: rust/target, cc-tmp, tmp and the marker survive --delete-excluded; a stale file still goes)"
+test_sync_to_protect
+echo "sync_to escaping (bin/rbuild/remote.sh: wildcard-named files shipped by exact name, a gitignored sibling isn't, a newline-named file survives)"
+test_sync_to_escaping
 echo "sync_to filelist (bin/rbuild/remote.sh: name-based excludes at any depth, a deleted file, .rbuild-include)"
 test_sync_to_filelist
+echo "read_rbuild_include validation (bin/rbuild/remote.sh: a '..' path component is rejected, 'a..b' and './x' are not)"
+test_read_rbuild_include_validation
 echo "to_nextest (bin/rcargo: test -p runs as nextest only when every argument maps)"
 test_to_nextest
 
