@@ -69,6 +69,26 @@ for form in --auth --pass --passwd --credentials --creds Bearer --private-key --
   ASIAFAKE0000 eyJFAKE0000 AIzaFAKE0000 xoxc-FAKE xoxd-FAKE --x=ghp_FAKE -Hghp_FAKE; do
   [ "$(logged_args publish "$form" FAKE0000)" = "[redacted]" ] || { echo "not redacted: $form" >&2; exit 1; }
 done
+# Over-redaction regression: a case-insensitive token-prefix group previously caught ordinary,
+# harmless args too -- "--tz=Asia/Tokyo" (via ASIA) and "--ask-me" (via the glued-short-flag case,
+# -\p{L} + "sk-" matching the "-a" + "sk-" inside "-ask-"). Neither is credential-shaped.
+for safe in --tz=Asia/Tokyo --ask-me; do
+  [ "$(logged_args check "$safe")" = "check $safe" ] || { echo "wrongly redacted: $safe" >&2; exit 1; }
+done
+# rcargo's own echo-redaction check (stderr, never rbuild.jsonl) mirrors log.rb's glued-short-flag
+# case with POSIX grep's -[[:alpha:]] in place of \p{L}: pull the live pattern out of bin/rcargo
+# itself (anchored on a literal from inside it, not a line number) so this can't silently drift
+# from whatever rcargo actually runs.
+rcargo_credential_pattern=$(grep -F 'gh[pousr]_' "$bin/rcargo" | grep -oE "'[^']*'" | head -1)
+rcargo_credential_pattern=${rcargo_credential_pattern#\'}
+rcargo_credential_pattern=${rcargo_credential_pattern%\'}
+[ -n "$rcargo_credential_pattern" ] || { echo "couldn't find rcargo's credential-check pattern" >&2; exit 1; }
+echo "-Hghp_FAKE0000" | grep -qiE "$rcargo_credential_pattern" ||
+  { echo "rcargo credential grep: a glued short flag (-Hghp_FAKE0000) was not redacted" >&2; exit 1; }
+echo "-Hxoxc-FAKE" | grep -qiE "$rcargo_credential_pattern" ||
+  { echo "rcargo credential grep: a glued short flag (-Hxoxc-FAKE) was not redacted" >&2; exit 1; }
+echo "owner::ghp_FAKE" | grep -qiE "$rcargo_credential_pattern" ||
+  { echo "rcargo credential grep: a non-glued token (owner::ghp_FAKE) was not redacted" >&2; exit 1; }
 # Credential subcommands never reach a remote host, even pinned or with a free slot.
 printf '#!/bin/bash\necho ssh-called >> "%s/ssh-calls"\nexit 0\n' "$tmp" > "$tmp/ssh"
 printf '#!/bin/bash\necho cargo-local\nexit 0\n' > "$tmp/cargo"

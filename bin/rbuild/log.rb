@@ -12,11 +12,21 @@ args.pop
 # bare tokens (GitHub, Slack, OpenAI-style, Stripe, GitLab, AWS key ids, JWTs, Google API keys).
 # The second alternation's prefixes are bare tokens, so they only fire right after a flag/word
 # boundary (start of string, =, :, whitespace, comma, or a glued short flag like -H before a
-# value): otherwise "sk-" alone would redact ordinary words like "disk-cache".
+# value): otherwise "sk-" alone would redact ordinary words like "disk-cache". That whole
+# delimiter+prefix alternation is wrapped in (?-i:...): the surrounding /i is for the plain
+# keywords (token, pass, auth, ...), but letting it apply here too over-redacted real, harmless
+# args -- "--tz=Asia/Tokyo" ([=:\s,] then case-insensitive "asia" matching the ASIA token-prefix)
+# lost its value for no reason. Exact-case prefixes keep eyJ/AKIA/ASIA/AIza meaningful while still
+# catching every real-world casing of an actual token (ghp_/xoxb-/sk-/... are themselves always
+# lowercase). (?-i:...) has to wrap the glued-flag delimiter too, not just the token list: Ruby's
+# /i case-folds \p{Lu} (any-case letter) right along with literal characters, so \p{Lu} alone
+# outside the (?-i:...) still matched a lowercase letter -- the "a" in "--ask-me" (itself just the
+# start of an ordinary word ending in "sk-", a token prefix) -- as a false-positive glued flag.
+# Inside (?-i:...), \p{Lu} means what it says: an uppercase letter, as in the real -Hghp_FAKE case.
 SENSITIVE = %r{
   \A\w+= | token | pass | secret | cred | auth | bearer | api[-_]?key | private[-_]?key |
   ://[^/]*@ |
-  (?:\A|[=:\s,]|-\p{L})(?:gh[pousr]_ | github_pat_ | xox[a-z]- | xapp- | sk- | [sr]k_(?:live|test)_ | glpat- | AKIA | ASIA | eyJ | AIza)
+  (?-i:(?:\A|[=:\s,]|-\p{Lu})(?:gh[pousr]_ | github_pat_ | xox[a-z]- | xapp- | sk- | [sr]k_(?:live|test)_ | glpat- | AKIA | ASIA | eyJ | AIza))
 }xi
 sensitive = args.include?("login") || args.any? { |arg| arg.match?(SENSITIVE) }
 args.select! { |arg| arg.end_with?(".rb") } if tool == "rtest"
