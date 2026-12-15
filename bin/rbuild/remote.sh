@@ -354,6 +354,15 @@ sync_to() {
       return 1
       ;;
   esac
+  # The remote end must be rsync 3.x too: macOS's /usr/bin/rsync is openrsync, which rejects the
+  # protect rules and --from0 ("security violation: zero-length pathname"). gfew runs Homebrew's;
+  # RBUILD_REMOTE_RSYNC overrides it for any host.
+  local remote_rsync=()
+  if [ -n "${RBUILD_REMOTE_RSYNC:-}" ]; then
+    remote_rsync=(--rsync-path="$RBUILD_REMOTE_RSYNC")
+  elif [ "$host" = gfew ]; then
+    remote_rsync=(--rsync-path=/opt/homebrew/bin/rsync)
+  fi
   "${SSH[@]}" "$host" "mkdir -p \"tmp/rcargo/$name\"" || return 1
   # git ls-files lists a submodule as a single gitlink path, not its contents; without
   # --recurse-submodules (which only works with -c, not -o) rsync then creates an empty dir on the
@@ -417,13 +426,13 @@ sync_to() {
     # parses that option, using whichever line-vs-NUL splitting mode is in effect *at that point*
     # on the command line -- --from0 arriving after --include-from is too late and the whole file
     # is read as a single newline-free "line" instead.
-    "$RSYNC" -e "${SSH[*]}" -a --delete --delete-excluded "${protect_filters[@]}" \
+    "$RSYNC" -e "${SSH[*]}" ${remote_rsync[@]+"${remote_rsync[@]}"} -a --delete --delete-excluded "${protect_filters[@]}" \
       --from0 --include-from="$include_list" --exclude='*' \
       "$root/" "$host:tmp/rcargo/$name/"
     rc=$?
     rm -f "$include_list"
   else
-    "$RSYNC" -e "${SSH[*]}" -a --delete --delete-excluded "${protect_filters[@]}" \
+    "$RSYNC" -e "${SSH[*]}" ${remote_rsync[@]+"${remote_rsync[@]}"} -a --delete --delete-excluded "${protect_filters[@]}" \
       --exclude target --exclude .git --exclude tmp --exclude node_modules \
       --exclude ios/build --exclude .bundle --exclude '.env*' --exclude .dev.vars --exclude .wrangler \
       --exclude '*.pem' --exclude '*.key' "$root/" "$host:tmp/rcargo/$name/"
