@@ -1,0 +1,72 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Clears duplicate mbsync UIDs in local Maildirs before a sync.
+#
+# `himalaya message move` (card Archive/Trash buttons, agents, the CLI) keeps
+# the source folder's ",U=N" in the moved file's name. When the target folder
+# already has a message with UID N, mbsync stops syncing that folder with
+# "Maildir error: duplicate UID N" until someone renames a file by hand
+# (personal/Archive was wedged 2026-12-13 to 12-16 this way).
+#
+# For each UID that appears more than once in a folder, the file delivered
+# first (the oldest leading timestamp in its name) keeps the UID; the others
+# lose ",U=N", so mbsync treats them as new local messages and uploads them.
+#
+# Usage: maildir-uid-heal [ROOT]   (default ~/Mail). Prints one line per rename.
+
+require 'find'
+
+module MaildirUidHeal
+  UID = /,U=(\d+)/
+
+  module_function
+
+  def folders(root)
+    found = []
+    Find.find(root) do |path|
+      next unless File.directory?(path)
+
+      found << path if File.directory?(File.join(path, 'cur')) && File.directory?(File.join(path, 'new'))
+    end
+    found.sort
+  end
+
+  def stamp(name)
+    name[/\A\d+/].to_i
+  end
+
+  # Returns [[from, to], ...] for one Maildir folder, renaming unless dry.
+  def heal(folder, dry: false)
+    files = %w[cur new].flat_map do |sub|
+      Dir.children(File.join(folder, sub)).map { File.join(folder, sub, _1) }
+    end
+    by_uid = files.group_by { File.basename(_1)[UID, 1] }
+    by_uid.delete(nil)
+    renames = []
+    by_uid.each_value do |same|
+      next if same.size < 2
+
+      same.sort_by { [stamp(File.basename(_1)), File.basename(_1)] }.drop(1).each do |path|
+        target = File.join(File.dirname(path), File.basename(path).sub(UID, ''))
+        next if File.exist?(target)
+
+        File.rename(path, target) unless dry
+        renames << [path, target]
+      end
+    end
+    renames
+  end
+
+  def run(root)
+    folders(root).flat_map { heal(_1) }
+  end
+end
+
+if $PROGRAM_NAME == __FILE__
+  root = ARGV[0] || File.join(Dir.home, 'Mail')
+  exit 0 unless File.directory?(root)
+  MaildirUidHeal.run(root).each do |from, to|
+    puts "maildir-uid-heal: #{from.delete_prefix("#{root}/")} -> #{File.basename(to)}"
+  end
+end

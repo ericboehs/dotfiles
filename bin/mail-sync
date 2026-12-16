@@ -52,6 +52,13 @@
 #     a stuck pipeline. It is now broken and logged without counting as an
 #     incident. A dead owner from *this* boot is still loud.
 #
+#  7. Duplicate UIDs from local moves, diagnosed 2026-12-16. `himalaya
+#     message move` keeps the source folder's ",U=N" in the moved file's
+#     name, so archiving from INBOX can collide with a UID Archive already
+#     has, and hazard (2) then holds the folder until a hand rename
+#     (personal/Archive, 2026-12-13 to 12-16). maildir-uid-heal now clears
+#     such collisions before each pull; each rename is logged.
+#
 # Deliberately no `set -e`: every failure path is handled explicitly, and -e
 # would reintroduce exactly the surprise described in (1).
 
@@ -193,6 +200,13 @@ hard=""
 {
 	echo "=== $(ts) start ==="
 
+	# --- 0. Clear UIDs a local move duplicated: see hazard (7) ----------
+	if ! maildir-uid-heal; then
+		result=fail
+		hard=1
+		detail="maildir-uid-heal failed"
+	fi
+
 	# --- 1. IMAP pull ---------------------------------------------------
 	# Both the exit status and the output matter: see hazard (2).
 	# rc is captured before anything else runs -- an assignment of its own
@@ -206,7 +220,7 @@ hard=""
 
 	if [ "$rc" -ne 0 ]; then
 		result=fail
-		detail="mbsync exited $rc"
+		detail="${detail:+$detail; }mbsync exited $rc"
 		# A nonzero exit is only excused by a socket error it printed.
 		[ -z "$socket" ] && hard=1
 	fi
