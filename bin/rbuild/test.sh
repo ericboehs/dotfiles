@@ -76,14 +76,18 @@ rtest_fixture() {
   mkdir -p "$work/home" "$work/stubs" "$work/repo/test" "$work/repo/bin"
   cat > "$work/stubs/ssh" <<'SH'
 #!/bin/bash
-# Understands: the reachability probe (last arg "true"), sync_to's remote mkdir (a no-op here),
-# and the actual test run (logged, then answered with $REMOTE_OUT/$REMOTE_RC).
+# Understands: the reachability probe (last arg "true"), sync_to's one-time remote-rsync-version
+# probe (a fake 3.x banner, so it's never mistaken for openrsync), sync_to's remote mkdir (a
+# no-op here), and the actual test run (logged, then answered with $REMOTE_OUT/$REMOTE_RC).
 args=("$@")
 n=${#args[@]}
 host=${args[$((n - 2))]}
 cmd=${args[$((n - 1))]}
 [ "$cmd" = true ] && exit 0
-case $cmd in *'mkdir -p "tmp/rcargo/'*) exit 0 ;; esac
+case $cmd in
+  *--version) printf 'rsync  version 3.2.7  protocol version 31\n'; exit 0 ;;
+  *'mkdir -p "tmp/rcargo/'*) exit 0 ;;
+esac
 [ -n "${SSH_LOG:-}" ] && printf 'HOST=%s CMD=%s\n' "$host" "$cmd" >> "$SSH_LOG"
 printf '%s' "${REMOTE_OUT:-}"
 exit "${REMOTE_RC:-0}"
@@ -868,6 +872,9 @@ EOF
 #!/bin/bash
 shift
 [ "$1" = true ] && exit 0
+# sync_to's one-time remote-rsync-version probe (P3 fix): answer any "<bin> --version" command
+# with a 3.x banner so the probe passes and the real sync call below is reached.
+case $1 in *--version) printf 'rsync  version 3.2.7  protocol version 31\n'; exit 0 ;; esac
 exit 0
 SH
   # Reads its own work dir from $SYNC_TEST_WORK (exported below) at run time, so this heredoc can
@@ -970,6 +977,68 @@ SH
     fi
   else
     fail "sync_to filelist: stub rsync never saw --include-from (argv: $(cat "$work/rsync.argv" 2>/dev/null))"
+  fi
+
+  # --- protect rules (P3 fix): node_modules, log, coverage and .bundle are anchored to the
+  #     project root (/node_modules/, /log/, /coverage/, /.bundle/), still on the rsync.argv from
+  #     the sync2 call above -------------------------------------------------------------------
+  if grep -qxF -- "--filter=P /node_modules/" "$work/rsync.argv" 2>/dev/null &&
+     grep -qxF -- "--filter=P /log/" "$work/rsync.argv" 2>/dev/null &&
+     grep -qxF -- "--filter=P /coverage/" "$work/rsync.argv" 2>/dev/null &&
+     grep -qxF -- "--filter=P /.bundle/" "$work/rsync.argv" 2>/dev/null; then
+    pass "sync_to filelist: protect rules anchor node_modules, log, coverage and .bundle to the project root"
+  else
+    fail "sync_to filelist: an anchored protect rule is missing from rsync argv: $(cat "$work/rsync.argv" 2>/dev/null)"
+  fi
+
+  # --- --rsync-path (P3 fix): a gfew* alias still gets the Homebrew override, a non-gfew host
+  #     doesn't, and RBUILD_REMOTE_RSYNC overrides the per-host default for any host -----------
+  (
+    source "$here/remote.sh"
+    # shellcheck disable=SC2034 # read via remote.sh's "${SSH[@]}" after sourcing, not by name here
+    SSH=("$work/stubs/ssh")
+    # shellcheck disable=SC2031
+    PATH="$work/stubs:$PATH"
+    RBUILD_RSYNC="$work/stubs/rsync"
+    export SYNC_TEST_WORK="$work"
+    sync_to gfew-build "$repo" sync2b
+  )
+  if grep -qxF -- '--rsync-path=/opt/homebrew/bin/rsync' "$work/rsync.argv" 2>/dev/null; then
+    pass "sync_to --rsync-path: a gfew* alias (gfew-build) still gets the Homebrew rsync override"
+  else
+    fail "sync_to --rsync-path: gfew* alias didn't get --rsync-path: $(cat "$work/rsync.argv" 2>/dev/null)"
+  fi
+
+  (
+    source "$here/remote.sh"
+    # shellcheck disable=SC2034
+    SSH=("$work/stubs/ssh")
+    # shellcheck disable=SC2031
+    PATH="$work/stubs:$PATH"
+    RBUILD_RSYNC="$work/stubs/rsync"
+    export SYNC_TEST_WORK="$work"
+    sync_to coop "$repo" sync2c
+  )
+  if grep -qF -- '--rsync-path=' "$work/rsync.argv" 2>/dev/null; then
+    fail "sync_to --rsync-path: a non-gfew host (coop) wrongly got --rsync-path: $(cat "$work/rsync.argv" 2>/dev/null)"
+  else
+    pass "sync_to --rsync-path: a non-gfew host (coop) is left to the remote's own rsync on PATH"
+  fi
+
+  (
+    source "$here/remote.sh"
+    # shellcheck disable=SC2034
+    SSH=("$work/stubs/ssh")
+    # shellcheck disable=SC2031
+    PATH="$work/stubs:$PATH"
+    RBUILD_RSYNC="$work/stubs/rsync"
+    export RBUILD_REMOTE_RSYNC=/custom/rsync SYNC_TEST_WORK="$work"
+    sync_to coop "$repo" sync2d
+  )
+  if grep -qxF -- '--rsync-path=/custom/rsync' "$work/rsync.argv" 2>/dev/null; then
+    pass "sync_to --rsync-path: RBUILD_REMOTE_RSYNC overrides the per-host default for any host"
+  else
+    fail "sync_to --rsync-path: RBUILD_REMOTE_RSYNC override didn't reach rsync argv: $(cat "$work/rsync.argv" 2>/dev/null)"
   fi
 }
 
