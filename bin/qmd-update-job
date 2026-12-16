@@ -178,6 +178,9 @@ refresh_doc_repos() {
 	CLEANUP_STATE="$HOME/.cache/qmd/last-cleanup"
 	if [ ! -f "$CLEANUP_STATE" ] || [ -n "$(find "$CLEANUP_STATE" -mtime +1 2>/dev/null)" ]; then
 		if qmd cleanup >>"$LOG" 2>&1; then
+			# VACUUM rewrites the entire DB through the WAL without truncating it.
+			sqlite3 "$HOME/.cache/qmd/index.sqlite" "PRAGMA busy_timeout=5000; PRAGMA wal_checkpoint(TRUNCATE);" >/dev/null 2>&1 ||
+				echo "--- $(ts) wal_checkpoint(TRUNCATE) failed (non-fatal) ---"
 			date >"$CLEANUP_STATE"
 		fi
 	fi
