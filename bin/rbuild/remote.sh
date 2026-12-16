@@ -356,13 +356,42 @@ sync_to() {
   esac
   # The remote end must be rsync 3.x too: macOS's /usr/bin/rsync is openrsync, which rejects the
   # protect rules and --from0 ("security violation: zero-length pathname"). gfew runs Homebrew's;
-  # RBUILD_REMOTE_RSYNC overrides it for any host.
-  local remote_rsync=()
+  # RBUILD_REMOTE_RSYNC overrides it for any host. Matched as gfew* (not a literal == gfew) so an
+  # alias like gfew.local or a Tailscale name still gets the override instead of silently falling
+  # back to whatever openrsync/rsync the login shell's PATH resolves on the real box named gfew.
+  local remote_rsync_path=
   if [ -n "${RBUILD_REMOTE_RSYNC:-}" ]; then
-    remote_rsync=(--rsync-path="$RBUILD_REMOTE_RSYNC")
-  elif [ "$host" = gfew ]; then
-    remote_rsync=(--rsync-path=/opt/homebrew/bin/rsync)
+    remote_rsync_path=$RBUILD_REMOTE_RSYNC
+  else
+    case $host in
+      gfew*) remote_rsync_path=/opt/homebrew/bin/rsync ;;
+    esac
   fi
+  local remote_rsync=()
+  [ -n "$remote_rsync_path" ] && remote_rsync=(--rsync-path="$remote_rsync_path")
+  # One-time-per-host probe of the actual remote rsync binary (plain "rsync" on the login shell's
+  # PATH when neither RBUILD_REMOTE_RSYNC nor the gfew* default applies -- coop's is GNU 3.x per
+  # the comment above, but nothing here has ever checked that). Without this, a remote openrsync
+  # only ever shows up later as a cryptic "security violation: zero-length pathname" or a silently
+  # ignored protect rule; probing once up front turns that into one clear line. Guarded by
+  # RBUILD_RSYNC_PROBED (a space-separated list, not an associative array -- bash 3.2 has none) so
+  # a caller that invokes sync_to more than once for the same host in one process -- none do today
+  # -- pays the ssh round trip only the first time.
+  case " ${RBUILD_RSYNC_PROBED:-} " in
+    *" $host "*) ;;
+    *)
+      local remote_rsync_bin=${remote_rsync_path:-rsync} remote_rsync_version
+      remote_rsync_version=$("${SSH[@]}" "$host" "$(printf '%q' "$remote_rsync_bin") --version" 2>&1)
+      case $remote_rsync_version in
+        *'version 3.'*) ;;
+        *)
+          echo "rbuild: remote rsync on $host ('$remote_rsync_bin') is not rsync 3.x (got: $(printf '%s' "$remote_rsync_version" | head -1)); set RBUILD_REMOTE_RSYNC=/path/to/rsync-3.x on $host" >&2
+          return 1
+          ;;
+      esac
+      RBUILD_RSYNC_PROBED="${RBUILD_RSYNC_PROBED:-} $host"
+      ;;
+  esac
   "${SSH[@]}" "$host" "mkdir -p \"tmp/rcargo/$name\"" || return 1
   # git ls-files lists a submodule as a single gitlink path, not its contents; without
   # --recurse-submodules (which only works with -c, not -o) rsync then creates an empty dir on the
@@ -403,10 +432,16 @@ sync_to() {
   # -- see sync_to's own ':(exclude,glob)**/tmp' and the fallback branch's unanchored
   # '--exclude tmp', both of which already exclude a nested tmp/ from what's sent, same as tmp/
   # itself.
+  # 'P /target/', 'P /node_modules/' and 'P /.bundle/' are anchored to the project root, not left
+  # to match at any depth like 'P tmp/': an unanchored protect rule here would also shield a stale
+  # tmp/rcargo/*/vendor/.bundle/config (BUNDLE_* credentials, shipped before .bundle was name-
+  # excluded) from --delete-excluded forever, and likewise any nested target/ or node_modules/ a
+  # project happens to have, none of which this host ever builds into directly -- only the
+  # root-level dirs cargo/npm/bundler actually write into here need protecting.
   local protect_filters=(
-    --filter='P /rust/target/' --filter='P target/' --filter='P /cc-tmp/' --filter='P tmp/' \
-    --filter='P /log/' --filter='P /coverage/' --filter='P node_modules/' \
-    --filter='P /ios/build/' --filter='P .bundle/' --filter='P /.rbuild-active'
+    --filter='P /rust/target/' --filter='P /target/' --filter='P /cc-tmp/' --filter='P tmp/' \
+    --filter='P /log/' --filter='P /coverage/' --filter='P /node_modules/' \
+    --filter='P /ios/build/' --filter='P /.bundle/' --filter='P /.rbuild-active'
   )
   filelist=$(mktemp) || return 1
   if (cd "$root" && git ls-files -co --exclude-standard -z -- . \
