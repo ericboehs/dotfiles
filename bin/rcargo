@@ -30,13 +30,15 @@ if [ "${RCARGO_NEXTEST:-1}" != 0 ] && to_nextest "$@"; then
     # unredacted on stderr (agent transcripts, CI logs) even though this line never reaches
     # rbuild.jsonl itself. Split into two greps because POSIX grep (unlike Ruby's (?-i:...)) can't
     # mix case sensitivity within one pattern: the first grep is log.rb's plain, case-insensitive
-    # keyword/URL check; the second is log.rb's glued-short-flag/bare-token group, matched without
-    # -i and with `-[[:upper:]]` (POSIX grep has no \p{Lu}) standing in for log.rb's `-\p{Lu}` --
-    # a pasted `-Hghp_FAKE`/`-Hxoxc-FAKE` (flag and token glued together, no `=`/`:`/space between
-    # them) is still redacted, but a plain word like `--ask-me` (lowercase `a` after the `-`) no
-    # longer is, matching log.rb's own case-sensitive exact-case token prefixes.
+    # keyword/URL check (plus log.rb's `\A\w+=` alternative, `^[[:alnum:]_]+=` here, so a pasted
+    # `FOO=secret`-style argument is redacted too); the second is log.rb's glued-short-flag/bare-
+    # token group, matched without -i and with `-[[:upper:]]` (POSIX grep has no \p{Lu}) standing
+    # in for log.rb's `-\p{Lu}` -- a pasted `-Hghp_FAKE`/`-Hxoxc-FAKE` (flag and token glued
+    # together, no `=`/`:`/space between them) is still redacted, but a plain word like `--ask-me`
+    # (lowercase `a` after the `-`) no longer is, matching log.rb's own case-sensitive exact-case
+    # token prefixes.
     if printf '%s\n' "${NEXTEST[*]}" |
-      grep -qiE 'token|pass|secret|cred|auth|bearer|api[-_]?key|private[-_]?key|://[^/]*@|login' ||
+      grep -qiE 'token|pass|secret|cred|auth|bearer|api[-_]?key|private[-_]?key|://[^/]*@|login|^[[:alnum:]_]+=' ||
       printf '%s\n' "${NEXTEST[*]}" |
       grep -qE '(^|[=:[:space:],]|-[[:upper:]])(gh[pousr]_|github_pat_|xox[a-z]-|xapp-|sk-|[sr]k_(live|test)_|glpat-|AKIA|ASIA|eyJ|AIza)'; then
       echo "rcargo: running cargo nextest (args omitted, look credential-shaped; RCARGO_NEXTEST=0 for plain cargo test)" >&2
