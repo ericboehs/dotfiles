@@ -47,6 +47,10 @@ export PI_CANVAS_THEME=system
 # server just falls back to the CLI after a refused connection.
 export QMD_MCP_URL=http://localhost:8181/mcp
 
+# Botsun's bin/check appends each Rust test that passed only on nextest's retry here, for the
+# nightly loop to fix (only on a Mac that runs it).
+[ -d ~/tmp/nightly ] && export BOTSUN_FLAKE_LOG=~/tmp/nightly/flakes.md
+
 # Machine-local env, the .zshenv counterpart to .zshrc's .zshrc.local. It has to
 # be here rather than there because the things that need it are not interactive:
 # a work box's AWS profile and gov-cloud regions, a Homebrew prefix that only
