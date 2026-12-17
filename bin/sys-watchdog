@@ -1,0 +1,613 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# sys-watchdog: zero-token host health monitor for macOS.
+#
+# Run every 60s by launchd (com.ericboehs.sys-watchdog). Watches for sustained:
+#   - Runaway per-process RAM (non-allowlisted process >= threshold)
+#   - Orphaned busy CPU processes (ppid=1) or orphan shell clusters
+#   - Sustained non-allowlisted CPU hogs
+#   - High swap usage
+#   - Laptop battery discharging while on AC power
+#   - Stuck SQLite WAL files >= 1 GB
+#
+# Alert-only (never kills processes). Sends one-shot reports to Earl via
+# pi-agent-link-relay (local on e14, over SSH from gfew/other Macs) with
+# 2-tick hysteresis, doubling re-alert, and recovery notices.
+#
+# Usage:
+#   sys-watchdog             Run one check pass, update state, alert on anomalies
+#   sys-watchdog --dry-run   Inspect live host and print what would be alerted
+#   sys-watchdog --json      Print current checks/anomalies as JSON
+#   sys-watchdog --status    Show active anomalies from state file
+
+require "fileutils"
+require "json"
+require "open3"
+require "optparse"
+require "socket"
+
+module SysWatchdog
+  DEFAULT_ALLOWLIST = %w[
+    omlx
+    omlx-server
+    Xcode
+    Simulator
+    CoreSimulator
+    launchd_sim
+    qemu
+    limactl
+    colima
+    Docker
+    com.docker
+    OrbStack
+    postgres
+    WindowServer
+    kernel_task
+    mds_stores
+    mdworker
+    Spotlight
+    Safari
+    Google\ Chrome
+    Microsoft\ Teams
+    Music
+    Photos
+    Blender
+    ollama
+    llama-server
+    TimeMachine
+    backupd
+  ].freeze
+
+  ORPHAN_SHELL_RE = %r{(?:\A|/)(?:sh|bash|zsh|dash|ruby|node|python3?)(?:\s|\z)}i
+
+  DEFAULT_WAL_DIRS = [
+    ".cache/qmd",
+    ".local/state/botsun",
+    ".local/share/botsun"
+  ].freeze
+
+  # Parses `ps -axo pid=,ppid=,pgid=,rss=,pcpu=,etime=,user=,args=` elapsed times
+  # Formats: MM:SS, HH:MM:SS, D-HH:MM:SS
+  def self.parse_etime(str)
+    s = str.to_s.strip
+    return 0 if s.empty?
+
+    days = 0
+    if s.include?("-")
+      d, s = s.split("-", 2)
+      days = d.to_i
+    end
+    parts = s.split(":").map(&:to_i)
+    secs =
+      case parts.length
+      when 3 then parts[0] * 3600 + parts[1] * 60 + parts[2]
+      when 2 then parts[0] * 60 + parts[1]
+      when 1 then parts[0]
+      else 0
+      end
+    days * 86_400 + secs
+  end
+
+  def self.format_duration(secs)
+    s = secs.to_i
+    return "#{s}s" if s < 60
+    return "#{s / 60}m#{s % 60}s" if s < 3600
+
+    h = s / 3600
+    m = (s % 3600) / 60
+    "#{h}h#{m}m"
+  end
+
+  def self.parse_ps(output, user: nil)
+    output.each_line.filter_map do |line|
+      stripped = line.strip
+      next if stripped.empty?
+
+      parts = stripped.split(/\s+/, 8)
+      next if parts.length < 8
+
+      pid, ppid, pgid, rss_kb, pcpu, etime, proc_user, cmd = parts
+      next if user && proc_user != user
+
+      {
+        pid: pid.to_i,
+        ppid: ppid.to_i,
+        pgid: pgid.to_i,
+        rss_gb: rss_kb.to_f / (1024.0 * 1024.0),
+        pcpu: pcpu.to_f,
+        etime_s: parse_etime(etime),
+        etime: etime,
+        user: proc_user,
+        cmd: cmd.to_s.gsub(/[\r\n\t]+/, " ").slice(0, 180)
+      }
+    end
+  end
+
+  def self.parse_swap_gb(output)
+    m = output.to_s.match(/used\s*=\s*([0-9.]+)\s*([KMGTP])?/i)
+    return 0.0 unless m
+
+    val = m[1].to_f
+    case (m[2] || "M").upcase
+    when "K" then val / (1024.0 * 1024.0)
+    when "M" then val / 1024.0
+    when "G" then val
+    when "T" then val * 1024.0
+    else val / 1024.0
+    end
+  end
+
+  # Parses `pmset -g batt` output.
+  # Returns nil if no battery is present (e.g., desktop Mac).
+  def self.parse_battery(output)
+    text = output.to_s
+    return nil unless text.include?("InternalBattery")
+
+    on_ac = text.include?("AC Power")
+    pct_m = text.match(/(\d+)%/)
+    return nil unless pct_m
+
+    discharging = text.match?(/;\s*discharging\b/i)
+    charging = text.match?(/;\s*(?:charging|charged|finishing charge)\b/i)
+    {
+      on_ac: on_ac,
+      pct: pct_m[1].to_i,
+      discharging: discharging,
+      charging: charging
+    }
+  end
+
+  class Runner
+    attr_reader :config
+
+    def initialize(config = {})
+      home = config[:home] || ENV.fetch("HOME")
+      host = config[:host] || detect_host(home)
+      total_ram_gb = config[:total_ram_gb] || detect_ram_gb
+      default_rss = [10.0, (total_ram_gb * 0.25).round(1)].min
+      default_rss = 4.0 if default_rss < 4.0
+
+      @config = {
+        home: home,
+        host: host,
+        user: config[:user] || ENV["USER"] || `id -un`.strip,
+        target_host: config[:target_host] || ENV.fetch("SYS_WATCHDOG_TARGET_HOST", "e14"),
+        target_session: config[:target_session] || ENV.fetch("SYS_WATCHDOG_TARGET_SESSION", "Earl"),
+        relay_path: config[:relay_path] || ENV["SYS_WATCHDOG_RELAY_PATH"] ||
+          File.join(home, "Code/github.com/ericboehs/pi-boehsline/packages/agent-link/bin/pi-agent-link-relay"),
+        remote_relay_path: config[:remote_relay_path] ||
+          "$HOME/Code/github.com/ericboehs/pi-boehsline/packages/agent-link/bin/pi-agent-link-relay",
+        state_file: config[:state_file] || File.join(home, ".local/state/sys-watchdog/state.json"),
+        log_file: config[:log_file] || File.join(home, ".local/state/sys-watchdog/watchdog.log"),
+        rss_gb: (config[:rss_gb] || ENV["SYS_WATCHDOG_RSS_GB"] || default_rss).to_f,
+        orphan_cpu_pct: (config[:orphan_cpu_pct] || ENV["SYS_WATCHDOG_ORPHAN_CPU"] || 80.0).to_f,
+        orphan_min_s: (config[:orphan_min_s] || ENV["SYS_WATCHDOG_ORPHAN_MIN_S"] || 180).to_i,
+        orphan_cluster_min: (config[:orphan_cluster_min] || ENV["SYS_WATCHDOG_ORPHAN_CLUSTER"] || 4).to_i,
+        cpu_hog_pct: (config[:cpu_hog_pct] || ENV["SYS_WATCHDOG_CPU_PCT"] || 150.0).to_f,
+        cpu_hog_min_s: (config[:cpu_hog_min_s] || ENV["SYS_WATCHDOG_CPU_MIN_S"] || 600).to_i,
+        swap_gb: (config[:swap_gb] || ENV["SYS_WATCHDOG_SWAP_GB"] || 8.0).to_f,
+        wal_gb: (config[:wal_gb] || ENV["SYS_WATCHDOG_WAL_GB"] || 1.0).to_f,
+        wal_dirs: config[:wal_dirs] || wal_dirs_from_env(home),
+        hits_required: (config[:hits_required] || ENV["SYS_WATCHDOG_HITS"] || 2).to_i,
+        cooldown_s: (config[:cooldown_s] || ENV["SYS_WATCHDOG_COOLDOWN_S"] || 3600).to_i,
+        ac_drop_pct: (config[:ac_drop_pct] || 3).to_i,
+        ac_low_pct: (config[:ac_low_pct] || 20).to_i,
+        allowlist: build_allowlist(home, config[:allowlist]),
+        self_pid: config[:self_pid] || Process.pid,
+        now: config[:now] || Time.now.to_i
+      }
+      @sender = config[:sender]
+      @collectors = config[:collectors] || {}
+    end
+
+    def detect_host(home)
+      host_file = File.join(home, "Code/github.com/ericboehs/dotfiles/.pi-agent/host")
+      raw =
+        if ENV["SYS_WATCHDOG_HOST"] && !ENV["SYS_WATCHDOG_HOST"].empty?
+          ENV["SYS_WATCHDOG_HOST"]
+        elsif File.file?(host_file)
+          File.read(host_file).strip
+        else
+          Socket.gethostname.split(".").first
+        end
+      raw.downcase.gsub(/[^a-z0-9-]/, "")
+    end
+
+    def detect_ram_gb
+      out, st = Open3.capture2("sysctl", "-n", "hw.memsize")
+      return 64.0 unless st.success? && !out.strip.empty?
+
+      out.strip.to_f / (1024.0**3)
+    rescue StandardError
+      64.0
+    end
+
+    def wal_dirs_from_env(home)
+      if ENV["SYS_WATCHDOG_WAL_DIRS"] && !ENV["SYS_WATCHDOG_WAL_DIRS"].empty?
+        ENV["SYS_WATCHDOG_WAL_DIRS"].split(":").map { |p| File.expand_path(p, home) }
+      else
+        DEFAULT_WAL_DIRS.map { |d| File.join(home, d) }
+      end
+    end
+
+    def build_allowlist(home, custom)
+      list = (custom || DEFAULT_ALLOWLIST).dup
+      if ENV["SYS_WATCHDOG_ALLOW"] && !ENV["SYS_WATCHDOG_ALLOW"].empty?
+        list.concat(ENV["SYS_WATCHDOG_ALLOW"].split(",").map(&:strip).reject(&:empty?))
+      end
+      cfg = File.join(home, ".config/sys-watchdog/allowlist.txt")
+      if File.file?(cfg)
+        File.readlines(cfg, chomp: true).each do |line|
+          item = line.sub(/#.*/, "").strip
+          list << item unless item.empty?
+        end
+      end
+      list.uniq
+    end
+
+    def allowlisted?(cmd)
+      down = cmd.downcase
+      @config[:allowlist].any? { |pat| down.include?(pat.downcase) }
+    end
+
+    def collect_processes
+      return @collectors[:processes].call if @collectors[:processes]
+
+      out, st = Open3.capture2("ps", "-axo", "pid=,ppid=,pgid=,rss=,pcpu=,etime=,user=,args=")
+      return [] unless st.success?
+
+      SysWatchdog.parse_ps(out, user: @config[:user])
+    end
+
+    def collect_swap_gb
+      return @collectors[:swap_gb].call if @collectors[:swap_gb]
+
+      out, st = Open3.capture2("sysctl", "-n", "vm.swapusage")
+      st.success? ? SysWatchdog.parse_swap_gb(out) : 0.0
+    end
+
+    def collect_battery
+      return @collectors[:battery].call if @collectors[:battery]
+
+      out, st = Open3.capture2("pmset", "-g", "batt")
+      st.success? ? SysWatchdog.parse_battery(out) : nil
+    end
+
+    def collect_wals
+      return @collectors[:wals].call if @collectors[:wals]
+
+      found = []
+      @config[:wal_dirs].each do |dir|
+        next unless File.directory?(dir)
+
+        Dir.glob(File.join(dir, "**", "*-wal")).each do |path|
+          next unless File.file?(path)
+
+          gb = File.size(path).to_f / (1024.0**3)
+          found << { path: path, gb: gb } if gb >= @config[:wal_gb]
+        rescue SystemCallError
+          next
+        end
+      end
+      found
+    end
+
+    def evaluate(state)
+      procs = collect_processes.reject { |p| p[:pid] == @config[:self_pid] }
+      swap_gb = collect_swap_gb
+      batt = collect_battery
+      wals = collect_wals
+      anomalies = {}
+
+      # 1. Runaway RAM
+      procs.each do |p|
+        next if p[:rss_gb] < @config[:rss_gb]
+        next if allowlisted?(p[:cmd])
+
+        anomalies["ram:#{p[:pid]}"] = {
+          kind: "ram",
+          severity: "now",
+          value: p[:rss_gb].round(2),
+          summary: format(
+            "PID %d (ppid %d, pgid %d) using %.1f GB RAM, %.0f%% CPU for %s: %s (stop: kill -TERM -- -%d)",
+            p[:pid], p[:ppid], p[:pgid], p[:rss_gb], p[:pcpu],
+            SysWatchdog.format_duration(p[:etime_s]), p[:cmd], p[:pgid]
+          )
+        }
+      end
+
+      # 2a. Orphaned busy-loop processes (ppid == 1)
+      busy_orphans = procs.select do |p|
+        p[:ppid] == 1 && p[:pcpu] >= 50.0 && !allowlisted?(p[:cmd])
+      end
+      orphan_shells = busy_orphans.select { |p| p[:cmd].match?(ORPHAN_SHELL_RE) }
+
+      if orphan_shells.length >= @config[:orphan_cluster_min]
+        total_cpu = orphan_shells.sum { |p| p[:pcpu] }.round(0)
+        pids = orphan_shells.map { |p| p[:pid] }.first(8).join(",")
+        sample_cmd = orphan_shells.first[:cmd]
+        anomalies["orphan_cluster"] = {
+          kind: "orphan_cluster",
+          severity: "now",
+          value: orphan_shells.length.to_f,
+          summary: format(
+            "%d orphaned busy processes (ppid=1, total %d%% CPU, pids: %s): %s",
+            orphan_shells.length, total_cpu, pids, sample_cmd
+          )
+        }
+      else
+        busy_orphans.each do |p|
+          next unless p[:pcpu] >= @config[:orphan_cpu_pct] && p[:etime_s] >= @config[:orphan_min_s]
+
+          anomalies["orphan_cpu:#{p[:pid]}"] = {
+            kind: "orphan_cpu",
+            severity: "now",
+            value: p[:pcpu].round(1),
+            summary: format(
+              "orphaned PID %d (ppid=1, pgid %d) at %.0f%% CPU, %.1f GB RAM for %s: %s",
+              p[:pid], p[:pgid], p[:pcpu], p[:rss_gb],
+              SysWatchdog.format_duration(p[:etime_s]), p[:cmd]
+            )
+          }
+        end
+      end
+
+      # 2b. Sustained non-allowlisted CPU hogs
+      procs.each do |p|
+        next if p[:pcpu] < @config[:cpu_hog_pct] || p[:etime_s] < @config[:cpu_hog_min_s]
+        next if allowlisted?(p[:cmd])
+        next if anomalies.key?("ram:#{p[:pid]}") || anomalies.key?("orphan_cpu:#{p[:pid]}")
+
+        anomalies["cpu:#{p[:pid]}"] = {
+          kind: "cpu",
+          severity: "today",
+          value: p[:pcpu].round(1),
+          summary: format(
+            "PID %d (ppid %d, pgid %d) sustained %.0f%% CPU, %.1f GB RAM for %s: %s",
+            p[:pid], p[:ppid], p[:pgid], p[:pcpu], p[:rss_gb],
+            SysWatchdog.format_duration(p[:etime_s]), p[:cmd]
+          )
+        }
+      end
+
+      # 3. Swap pressure
+      if swap_gb >= @config[:swap_gb]
+        anomalies["swap"] = {
+          kind: "swap",
+          severity: "today",
+          value: swap_gb.round(2),
+          summary: format("swap usage at %.1f GB (threshold %.1f GB)", swap_gb, @config[:swap_gb])
+        }
+      end
+
+      # 4. AC power drain (laptops)
+      batt_state = update_battery_state(state, batt)
+      if batt && batt[:on_ac]
+        dropped = batt_state["ac_peak_pct"] - batt[:pct]
+        draining = batt[:discharging] ||
+          (dropped >= @config[:ac_drop_pct] && (@config[:now] - batt_state["ac_since"]) >= 300) ||
+          (batt[:pct] <= @config[:ac_low_pct] && !batt[:charging])
+        if draining
+          urgent = batt[:pct] <= @config[:ac_low_pct]
+          anomalies["ac_drain"] = {
+            kind: "ac_drain",
+            severity: urgent ? "now" : "today",
+            immediate: urgent,
+            value: (100 - batt[:pct]).to_f,
+            summary: format(
+              "battery at %d%% and draining on AC power (peak on AC: %d%%, discharging=%s)",
+              batt[:pct], batt_state["ac_peak_pct"], batt[:discharging]
+            )
+          }
+        end
+      end
+
+      # 5. Large SQLite WAL files
+      wals.each do |w|
+        anomalies["wal:#{w[:path]}"] = {
+          kind: "wal",
+          severity: "today",
+          value: w[:gb].round(2),
+          summary: format("SQLite WAL %.2f GB: %s (threshold %.1f GB)", w[:gb], w[:path], @config[:wal_gb])
+        }
+      end
+
+      {
+        host: @config[:host],
+        checked_at: @config[:now],
+        swap_gb: swap_gb.round(2),
+        battery: batt,
+        anomalies: anomalies,
+        batt_state: batt_state
+      }
+    end
+
+    def update_battery_state(state, batt)
+      prev = state["battery"] || {}
+      return {} unless batt && batt[:on_ac]
+
+      if prev["on_ac"]
+        peak = [prev["ac_peak_pct"].to_i, batt[:pct]].max
+        { "on_ac" => true, "ac_since" => prev["ac_since"].to_i, "ac_peak_pct" => peak, "last_pct" => batt[:pct] }
+      else
+        { "on_ac" => true, "ac_since" => @config[:now], "ac_peak_pct" => batt[:pct], "last_pct" => batt[:pct] }
+      end
+    end
+
+    def load_state
+      return { "items" => {}, "battery" => {} } unless File.file?(@config[:state_file])
+
+      JSON.parse(File.read(@config[:state_file]))
+    rescue StandardError
+      { "items" => {}, "battery" => {} }
+    end
+
+    def save_state(state)
+      FileUtils.mkdir_p(File.dirname(@config[:state_file]))
+      tmp = "#{@config[:state_file]}.tmp.#{Process.pid}"
+      File.write(tmp, JSON.pretty_generate(state) + "\n")
+      File.rename(tmp, @config[:state_file])
+    end
+
+    def log_line(msg)
+      FileUtils.mkdir_p(File.dirname(@config[:log_file]))
+      File.open(@config[:log_file], "a") do |f|
+        f.puts("#{Time.at(@config[:now]).strftime('%Y-%m-%d %H:%M:%S')} #{msg}")
+      end
+    rescue StandardError
+      nil
+    end
+
+    def run(dry_run: false)
+      state = load_state
+      eval_res = evaluate(state)
+      current = eval_res[:anomalies]
+      items = (state["items"] || {}).dup
+      alerts = []
+      recoveries = []
+
+      # Check current anomalies against hysteresis & dedupe
+      current.each do |key, info|
+        entry = items[key] || { "streak" => 0, "alerted" => false, "last_alert_at" => 0, "last_value" => 0.0 }
+        entry["streak"] = entry["streak"].to_i + 1
+        entry["kind"] = info[:kind]
+        entry["summary"] = info[:summary]
+        entry["value"] = info[:value]
+
+        needed = info[:immediate] ? 1 : @config[:hits_required]
+        should_alert =
+          if !entry["alerted"]
+            entry["streak"] >= needed
+          else
+            doubled = entry["last_value"].to_f > 0 && info[:value].to_f >= entry["last_value"].to_f * 2.0
+            cooled = (@config[:now] - entry["last_alert_at"].to_i) >= @config[:cooldown_s]
+            doubled || cooled
+          end
+
+        if should_alert
+          alerts << info.merge(key: key, re_alert: entry["alerted"])
+          entry["alerted"] = true
+          entry["last_alert_at"] = @config[:now]
+          entry["last_value"] = info[:value]
+        end
+
+        items[key] = entry
+      end
+
+      # Detect recoveries for keys no longer firing
+      (items.keys - current.keys).each do |key|
+        entry = items.delete(key)
+        next unless entry["alerted"]
+
+        recoveries << { key: key, kind: entry["kind"], summary: entry["summary"] }
+      end
+
+      new_state = { "items" => items, "battery" => eval_res[:batt_state], "updated_at" => @config[:now] }
+      message = format_message(alerts, recoveries)
+
+      if message && !dry_run
+        sent = deliver(message)
+        if sent
+          log_line("SENT to #{@config[:target_session]}: #{message.tr("\n", ' | ')}")
+        else
+          # Roll back alerted flag so next tick retries delivery
+          alerts.each { |a| items[a[:key]]["alerted"] = false if items[a[:key]] }
+          log_line("DELIVERY FAILED (will retry): #{message.tr("\n", ' | ')}")
+        end
+      elsif message && dry_run
+        log_line("DRY-RUN would send: #{message.tr("\n", ' | ')}")
+      end
+
+      save_state(new_state) unless dry_run
+
+      eval_res.merge(alerts: alerts, recoveries: recoveries, message: message, state: new_state)
+    end
+
+    def format_message(alerts, recoveries)
+      return nil if alerts.empty? && recoveries.empty?
+
+      lines = ["[sys-watchdog@#{@config[:host]}] #{alerts.length} alert(s), #{recoveries.length} resolved"]
+      alerts.each do |a|
+        tag = a[:re_alert] ? "#{a[:severity]} (escalated/repeat)" : a[:severity]
+        lines << "#{tag} #{a[:kind]}: #{a[:summary]}"
+      end
+      recoveries.each do |r|
+        lines << "resolved #{r[:kind]}: cleared (#{r[:summary]})"
+      end
+      lines.join("\n")
+    end
+
+    def build_relay_payload(message)
+      payload = { to: @config[:target_session], message: message }
+      # pi-agent-link-relay rejects `from` claiming the host it runs on;
+      # only attach `from` when sending cross-host (e.g. gfew -> e14).
+      payload[:from] = "sys-watchdog@#{@config[:host]}" if @config[:host] != @config[:target_host]
+      payload
+    end
+
+    def deliver(message)
+      payload = build_relay_payload(message)
+      return @sender.call(payload) if @sender
+
+      json = JSON.generate(payload)
+      path_env = "$HOME/.local/share/mise/shims:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+
+      out, st =
+        if @config[:host] == @config[:target_host]
+          return false unless File.executable?(@config[:relay_path])
+
+          env = { "PATH" => "#{@config[:home]}/.local/share/mise/shims:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" }
+          Open3.capture2e(env, @config[:relay_path], "send", stdin_data: json)
+        else
+          remote_cmd = "PATH=#{path_env} #{@config[:remote_relay_path]} send"
+          Open3.capture2e(
+            "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+            "-o", "ClearAllForwardings=yes", @config[:target_host], remote_cmd,
+            stdin_data: json
+          )
+        end
+
+      return false unless st.success?
+
+      parsed = JSON.parse(out.lines.last.to_s)
+      parsed["ok"] == true
+    rescue StandardError => e
+      log_line("deliver error: #{e.class}: #{e.message}")
+      false
+    end
+  end
+end
+
+if $PROGRAM_NAME == __FILE__
+  opts = { dry_run: false, json: false, status: false }
+  OptionParser.new do |o|
+    o.banner = "Usage: sys-watchdog [--dry-run] [--json] [--status]"
+    o.on("--dry-run", "Evaluate live host without sending or writing state") { opts[:dry_run] = true }
+    o.on("--json", "Print evaluation JSON to stdout") { opts[:json] = true }
+    o.on("--status", "Print tracked anomalies from state file") { opts[:status] = true }
+  end.parse!
+
+  runner = SysWatchdog::Runner.new
+  if opts[:status]
+    puts JSON.pretty_generate(runner.load_state)
+    exit 0
+  end
+
+  res = runner.run(dry_run: opts[:dry_run])
+  if opts[:json]
+    puts JSON.pretty_generate(res)
+  elsif opts[:dry_run]
+    if res[:anomalies].empty?
+      puts "sys-watchdog@#{res[:host]}: healthy (swap=#{res[:swap_gb]} GB, battery=#{res[:battery] || 'none'})"
+    else
+      puts "sys-watchdog@#{res[:host]}: #{res[:anomalies].length} anomaly(ies) detected:"
+      res[:anomalies].each_value { |a| puts "  [#{a[:severity]}] #{a[:kind]}: #{a[:summary]}" }
+      if res[:message]
+        puts "\nWould send via agent-link:\n#{res[:message]}"
+      else
+        puts "\n(Streak < hits_required=#{runner.config[:hits_required]}; would wait for next tick before alerting.)"
+      end
+    end
+  end
+end

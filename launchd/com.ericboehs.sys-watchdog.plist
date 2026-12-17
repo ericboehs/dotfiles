@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.ericboehs.sys-watchdog</string>
+
+    <!-- launchd expands neither ~ nor $HOME, so a shell does: this file stays
+         free of any host's home directory and works on both e14 and gfew. -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>-c</string>
+        <string>mkdir -p "$HOME/.local/state/sys-watchdog" &amp;&amp; exec /usr/bin/nice -n 10 "$HOME/bin/sys-watchdog" &gt;&gt; "$HOME/.local/state/sys-watchdog/launchd.log" 2&gt;&amp;1</string>
+    </array>
+
+    <key>StartInterval</key>
+    <integer>60</integer>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>LowPriorityIO</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Background</string>
+</dict>
+</plist>
