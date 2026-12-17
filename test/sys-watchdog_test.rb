@@ -33,6 +33,7 @@ class SysWatchdogTest < Minitest::Test
         processes: -> { [] },
         swap_gb: -> { 0.5 },
         battery: -> { nil },
+        disk: -> { { used_pct: 50, free_gb: 200.0, mount: "/" } },
         wals: -> { [] }
       }
     }
@@ -136,5 +137,51 @@ class SysWatchdogTest < Minitest::Test
     # Now delivery succeeds on next tick
     make_runner(now: 1120, collectors: cols).run
     assert_equal 1, @sent.length
+  end
+
+  def test_parse_meminfo_df_and_remote_linux_snapshot
+    raw = <<~SNAP
+      ===SW:WHOAMI===
+      agent
+      ===SW:MEMINFO===
+      MemTotal:       32640644 kB
+      SwapTotal:      25182204 kB
+      SwapFree:       10485760 kB
+      ===SW:DF===
+      Filesystem     1024-blocks       Used Available Capacity  Mounted on
+      /dev/nvme0n1p2   453824960  435671962  12582912      96% /
+      ===SW:PS===
+            1     0     1   14432   0.0 140-16:59:06 root  /usr/lib/systemd/systemd
+        20001     1 20001 9437184 180.0      12:30 agent /home/agent/.cargo/bin/rustc --crate-name big
+      ===SW:WALS===
+      2147483648\t/home/agent/.local/state/botsun/db.sqlite-wal
+    SNAP
+
+    snap = SysWatchdog.parse_remote_snapshot(raw)
+    assert_equal "agent", snap[:user]
+    assert_in_delta 31.13, snap[:ram_gb], 0.05
+    assert_in_delta 14.02, snap[:swap_gb], 0.05
+    assert_equal 96, snap[:disk][:used_pct]
+    assert_in_delta 12.0, snap[:disk][:free_gb], 0.05
+    assert_equal 1, snap[:processes].length
+    assert_equal 20_001, snap[:processes].first[:pid]
+    assert_equal 1, snap[:wals].length
+
+    # Remote runner uses local_delivery=true on e14, separate state-coop.json, and from=sys-watchdog@coop
+    r1 = SysWatchdog::Runner.for_remote("coop", snap, home: @tmp, now: 1000, sender: ->(p) { @sent << p; true })
+    assert_equal true, r1.config[:local_delivery]
+    assert_equal File.join(@tmp, ".local/state/sys-watchdog/state-coop.json"), r1.config[:state_file]
+    r1.run
+    assert_empty @sent
+
+    r2 = SysWatchdog::Runner.for_remote("coop", snap, home: @tmp, now: 1060, sender: ->(p) { @sent << p; true })
+    r2.run
+    assert_equal 1, @sent.length
+    assert_equal "sys-watchdog@coop", @sent[0][:from]
+    assert_includes @sent[0][:message], "[sys-watchdog@coop]"
+    assert_includes @sent[0][:message], "now ram:"
+    assert_includes @sent[0][:message], "today swap:"
+    assert_includes @sent[0][:message], "now disk:"
+    assert_includes @sent[0][:message], "today wal:"
   end
 end

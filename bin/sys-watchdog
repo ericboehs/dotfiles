@@ -16,10 +16,11 @@
 # 2-tick hysteresis, doubling re-alert, and recovery notices.
 #
 # Usage:
-#   sys-watchdog             Run one check pass, update state, alert on anomalies
-#   sys-watchdog --dry-run   Inspect live host and print what would be alerted
-#   sys-watchdog --json      Print current checks/anomalies as JSON
-#   sys-watchdog --status    Show active anomalies from state file
+#   sys-watchdog                  Run one check pass, update state, alert on anomalies
+#   sys-watchdog --remote coop    Poll a remote Linux host over SSH from this Mac
+#   sys-watchdog --dry-run        Inspect host and print what would be alerted
+#   sys-watchdog --json           Print current checks/anomalies as JSON
+#   sys-watchdog --status         Show active anomalies from state file
 
 require "fileutils"
 require "json"
@@ -138,6 +139,94 @@ module SysWatchdog
     end
   end
 
+  # Parses Linux `/proc/meminfo` (MemTotal, SwapTotal, SwapFree in kB).
+  def self.parse_meminfo(output)
+    vals = {}
+    output.to_s.each_line do |line|
+      m = line.match(/^(MemTotal|SwapTotal|SwapFree):\s+(\d+)\s*kB/i)
+      vals[m[1]] = m[2].to_f if m
+    end
+    ram_gb = (vals["MemTotal"] || 0.0) / (1024.0 * 1024.0)
+    swap_used_kb = [(vals["SwapTotal"] || 0.0) - (vals["SwapFree"] || 0.0), 0.0].max
+    { ram_gb: ram_gb, swap_used_gb: swap_used_kb / (1024.0 * 1024.0) }
+  end
+
+  # Parses `df -Pk <path>` output. Returns { used_pct:, free_gb:, mount: } or nil.
+  def self.parse_df(output)
+    lines = output.to_s.lines.map(&:strip).reject(&:empty?)
+    return nil if lines.empty?
+
+    data = lines.last
+    return nil if data.start_with?("Filesystem")
+
+    parts = data.split(/\s+/, 6)
+    return nil if parts.length < 6
+
+    avail_kb = parts[3].to_f
+    used_pct = parts[4].delete("%").to_i
+    { used_pct: used_pct, free_gb: avail_kb / (1024.0 * 1024.0), mount: parts[5] }
+  end
+
+  # Parses sectioned output from a single remote Linux SSH probe.
+  def self.parse_remote_snapshot(output)
+    sections = Hash.new { |h, k| h[k] = +"" }
+    cur = nil
+    output.to_s.each_line do |line|
+      if (m = line.match(/^===SW:([A-Z]+)===$/))
+        cur = m[1]
+      elsif cur
+        sections[cur] << line
+      end
+    end
+
+    user = sections["WHOAMI"].strip
+    mem = parse_meminfo(sections["MEMINFO"])
+    disk = parse_df(sections["DF"])
+    procs = parse_ps(sections["PS"], user: user.empty? ? nil : user)
+    wals = sections["WALS"].each_line.filter_map do |line|
+      bytes, path = line.strip.split("\t", 2)
+      next unless bytes && path && !path.empty?
+
+      { path: path, gb: bytes.to_f / (1024.0**3) }
+    end
+
+    {
+      user: user,
+      ram_gb: mem[:ram_gb] > 0 ? mem[:ram_gb] : 32.0,
+      swap_gb: mem[:swap_used_gb],
+      disk: disk,
+      processes: procs,
+      wals: wals
+    }
+  end
+
+  REMOTE_PROBE_CMD = <<~'SH'.strip
+    printf '===SW:WHOAMI===\n'
+    whoami
+    printf '===SW:MEMINFO===\n'
+    grep -E '^(MemTotal|SwapTotal|SwapFree):' /proc/meminfo 2>/dev/null || true
+    printf '===SW:DF===\n'
+    df -Pk "$HOME" 2>/dev/null || df -Pk / 2>/dev/null || true
+    printf '===SW:PS===\n'
+    ps -axo pid=,ppid=,pgid=,rss=,pcpu=,etime=,user=,args= 2>/dev/null || true
+    printf '===SW:WALS===\n'
+    for d in "$HOME/.cache" "$HOME/.local/state" "$HOME/.local/share"; do
+      [ -d "$d" ] && find "$d" -maxdepth 4 -type f -name '*-wal' -size +1000M -printf '%s\t%p\n' 2>/dev/null || true
+    done
+  SH
+
+  def self.fetch_remote_snapshot(remote_host, ssh_timeout: 8)
+    out, st = Open3.capture2(
+      "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=#{ssh_timeout}",
+      "-o", "ClearAllForwardings=yes", remote_host, REMOTE_PROBE_CMD
+    )
+    return nil unless st.success? && out.include?("===SW:PS===")
+
+    parse_remote_snapshot(out)
+  rescue StandardError
+    nil
+  end
+
   # Parses `pmset -g batt` output.
   # Returns nil if no battery is present (e.g., desktop Mac).
   def self.parse_battery(output)
@@ -168,9 +257,12 @@ module SysWatchdog
       default_rss = [10.0, (total_ram_gb * 0.25).round(1)].min
       default_rss = 4.0 if default_rss < 4.0
 
+      state_name = config[:remote] ? "state-#{host}.json" : "state.json"
       @config = {
         home: home,
         host: host,
+        remote: config[:remote],
+        local_delivery: config.key?(:local_delivery) ? config[:local_delivery] : (host == (config[:target_host] || ENV.fetch("SYS_WATCHDOG_TARGET_HOST", "e14"))),
         user: config[:user] || ENV["USER"] || `id -un`.strip,
         target_host: config[:target_host] || ENV.fetch("SYS_WATCHDOG_TARGET_HOST", "e14"),
         target_session: config[:target_session] || ENV.fetch("SYS_WATCHDOG_TARGET_SESSION", "Earl"),
@@ -178,7 +270,7 @@ module SysWatchdog
           File.join(home, "Code/github.com/ericboehs/pi-boehsline/packages/agent-link/bin/pi-agent-link-relay"),
         remote_relay_path: config[:remote_relay_path] ||
           "$HOME/Code/github.com/ericboehs/pi-boehsline/packages/agent-link/bin/pi-agent-link-relay",
-        state_file: config[:state_file] || File.join(home, ".local/state/sys-watchdog/state.json"),
+        state_file: config[:state_file] || File.join(home, ".local/state/sys-watchdog", state_name),
         log_file: config[:log_file] || File.join(home, ".local/state/sys-watchdog/watchdog.log"),
         rss_gb: (config[:rss_gb] || ENV["SYS_WATCHDOG_RSS_GB"] || default_rss).to_f,
         orphan_cpu_pct: (config[:orphan_cpu_pct] || ENV["SYS_WATCHDOG_ORPHAN_CPU"] || 80.0).to_f,
@@ -187,6 +279,8 @@ module SysWatchdog
         cpu_hog_pct: (config[:cpu_hog_pct] || ENV["SYS_WATCHDOG_CPU_PCT"] || 150.0).to_f,
         cpu_hog_min_s: (config[:cpu_hog_min_s] || ENV["SYS_WATCHDOG_CPU_MIN_S"] || 600).to_i,
         swap_gb: (config[:swap_gb] || ENV["SYS_WATCHDOG_SWAP_GB"] || 8.0).to_f,
+        disk_pct: (config[:disk_pct] || ENV["SYS_WATCHDOG_DISK_PCT"] || 90).to_i,
+        disk_free_gb: (config[:disk_free_gb] || ENV["SYS_WATCHDOG_DISK_FREE_GB"] || 20.0).to_f,
         wal_gb: (config[:wal_gb] || ENV["SYS_WATCHDOG_WAL_GB"] || 1.0).to_f,
         wal_dirs: config[:wal_dirs] || wal_dirs_from_env(home),
         hits_required: (config[:hits_required] || ENV["SYS_WATCHDOG_HITS"] || 2).to_i,
@@ -199,6 +293,25 @@ module SysWatchdog
       }
       @sender = config[:sender]
       @collectors = config[:collectors] || {}
+    end
+
+    def self.for_remote(remote_host, snapshot, overrides = {})
+      norm_host = remote_host.to_s.downcase.gsub(/[^a-z0-9-]/, "")
+      new({
+        host: norm_host,
+        remote: remote_host,
+        local_delivery: true,
+        user: snapshot[:user],
+        total_ram_gb: snapshot[:ram_gb],
+        self_pid: -1,
+        collectors: {
+          processes: -> { snapshot[:processes] },
+          swap_gb: -> { snapshot[:swap_gb] },
+          battery: -> { nil },
+          disk: -> { snapshot[:disk] },
+          wals: -> { snapshot[:wals] }
+        }
+      }.merge(overrides))
     end
 
     def detect_host(home)
@@ -274,6 +387,15 @@ module SysWatchdog
       st.success? ? SysWatchdog.parse_battery(out) : nil
     end
 
+    def collect_disk
+      return @collectors[:disk].call if @collectors[:disk]
+
+      out, st = Open3.capture2("/bin/df", "-Pk", @config[:home])
+      st.success? ? SysWatchdog.parse_df(out) : nil
+    rescue StandardError
+      nil
+    end
+
     def collect_wals
       return @collectors[:wals].call if @collectors[:wals]
 
@@ -297,6 +419,7 @@ module SysWatchdog
       procs = collect_processes.reject { |p| p[:pid] == @config[:self_pid] }
       swap_gb = collect_swap_gb
       batt = collect_battery
+      disk = collect_disk
       wals = collect_wals
       anomalies = {}
 
@@ -413,10 +536,25 @@ module SysWatchdog
         }
       end
 
+      # 6. Disk space (home volume)
+      if disk && (disk[:used_pct] >= @config[:disk_pct] || disk[:free_gb] <= @config[:disk_free_gb])
+        urgent = disk[:used_pct] >= 95 || disk[:free_gb] <= 10.0
+        anomalies["disk:#{disk[:mount]}"] = {
+          kind: "disk",
+          severity: urgent ? "now" : "today",
+          value: disk[:used_pct].to_f,
+          summary: format(
+            "disk %s at %d%% used (%.1f GB free; thresholds %d%% / %.0f GB)",
+            disk[:mount], disk[:used_pct], disk[:free_gb], @config[:disk_pct], @config[:disk_free_gb]
+          )
+        }
+      end
+
       {
         host: @config[:host],
         checked_at: @config[:now],
         swap_gb: swap_gb.round(2),
+        disk: disk,
         battery: batt,
         anomalies: anomalies,
         batt_state: batt_state
@@ -541,7 +679,7 @@ module SysWatchdog
     def build_relay_payload(message)
       payload = { to: @config[:target_session], message: message }
       # pi-agent-link-relay rejects `from` claiming the host it runs on;
-      # only attach `from` when sending cross-host (e.g. gfew -> e14).
+      # attach `from` whenever the monitored host differs from the relay host.
       payload[:from] = "sys-watchdog@#{@config[:host]}" if @config[:host] != @config[:target_host]
       payload
     end
@@ -554,7 +692,7 @@ module SysWatchdog
       path_env = "$HOME/.local/share/mise/shims:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 
       cmd, env =
-        if @config[:host] == @config[:target_host]
+        if @config[:local_delivery]
           return false unless File.executable?(@config[:relay_path])
 
           [
@@ -600,26 +738,40 @@ module SysWatchdog
 end
 
 if $PROGRAM_NAME == __FILE__
-  opts = { dry_run: false, json: false, status: false }
+  opts = { dry_run: false, json: false, status: false, remote: nil }
   OptionParser.new do |o|
-    o.banner = "Usage: sys-watchdog [--dry-run] [--json] [--status]"
-    o.on("--dry-run", "Evaluate live host without sending or writing state") { opts[:dry_run] = true }
+    o.banner = "Usage: sys-watchdog [--remote HOST] [--dry-run] [--json] [--status]"
+    o.on("--remote HOST", "Poll a remote Linux host over SSH from this Mac") { |h| opts[:remote] = h }
+    o.on("--dry-run", "Evaluate host without sending or writing state") { opts[:dry_run] = true }
     o.on("--json", "Print evaluation JSON to stdout") { opts[:json] = true }
     o.on("--status", "Print tracked anomalies from state file") { opts[:status] = true }
   end.parse!
 
-  runner = SysWatchdog::Runner.new
   if opts[:status]
+    runner = opts[:remote] ? SysWatchdog::Runner.new(host: opts[:remote], remote: opts[:remote]) : SysWatchdog::Runner.new
     puts JSON.pretty_generate(runner.load_state)
     exit 0
   end
+
+  runner =
+    if opts[:remote]
+      snap = SysWatchdog.fetch_remote_snapshot(opts[:remote])
+      if snap.nil?
+        warn "sys-watchdog@#{opts[:remote]}: unreachable (skipping)" if opts[:dry_run]
+        exit 0
+      end
+      SysWatchdog::Runner.for_remote(opts[:remote], snap)
+    else
+      SysWatchdog::Runner.new
+    end
 
   res = runner.run(dry_run: opts[:dry_run])
   if opts[:json]
     puts JSON.pretty_generate(res)
   elsif opts[:dry_run]
+    disk_str = res[:disk] ? "#{res[:disk][:used_pct]}% used (#{format('%.1f', res[:disk][:free_gb])} GB free)" : "n/a"
     if res[:anomalies].empty?
-      puts "sys-watchdog@#{res[:host]}: healthy (swap=#{res[:swap_gb]} GB, battery=#{res[:battery] || 'none'})"
+      puts "sys-watchdog@#{res[:host]}: healthy (swap=#{res[:swap_gb]} GB, disk=#{disk_str}, battery=#{res[:battery] || 'none'})"
     else
       puts "sys-watchdog@#{res[:host]}: #{res[:anomalies].length} anomaly(ies) detected:"
       res[:anomalies].each_value { |a| puts "  [#{a[:severity]}] #{a[:kind]}: #{a[:summary]}" }
