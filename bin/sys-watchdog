@@ -47,6 +47,8 @@ module SysWatchdog
     kernel_task
     mds_stores
     mdworker
+    mediaanalysisd
+    photoanalysisd
     Spotlight
     Safari
     Google\ Chrome
@@ -61,8 +63,8 @@ module SysWatchdog
   ].freeze
 
   ORPHAN_SHELL_RE = %r{(?:\A|/)(?:sh|bash|zsh|dash|ruby|node|python3?)(?:\s|\z)}i
-  # On macOS, launchd spawns every GUI app with ppid=1; they are not orphans.
-  MACOS_GUI_APP_RE = %r{(?:\A|/)(?:System/|Users/[^/]+/)?Applications/[^/]+\.app/Contents/}
+  # On macOS, launchd spawns GUI apps and Apple system daemons with ppid=1; they are not orphans.
+  MACOS_LAUNCHD_OWNED_RE = %r{(?:\A|/)(?:(?:System/|Users/[^/]+/)?Applications/[^/]+\.app/Contents/|System/Library/|usr/libexec/)}
 
   DEFAULT_WAL_DIRS = [
     ".cache/qmd",
@@ -442,9 +444,9 @@ module SysWatchdog
         }
       end
 
-      # 2a. Orphaned busy-loop processes (ppid == 1, excluding macOS GUI .app bundles)
+      # 2a. Orphaned busy-loop processes (ppid == 1, excluding macOS GUI .app bundles & system daemons)
       busy_orphans = procs.select do |p|
-        p[:ppid] == 1 && p[:pcpu] >= 50.0 && !allowlisted?(p[:cmd]) && !p[:cmd].match?(MACOS_GUI_APP_RE)
+        p[:ppid] == 1 && p[:pcpu] >= 50.0 && !allowlisted?(p[:cmd]) && !p[:cmd].match?(MACOS_LAUNCHD_OWNED_RE)
       end
       orphan_shells = busy_orphans.select { |p| p[:cmd].match?(ORPHAN_SHELL_RE) }
 
