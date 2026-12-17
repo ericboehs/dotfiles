@@ -11,7 +11,7 @@
     <array>
         <string>/bin/sh</string>
         <string>-c</string>
-        <string>mkdir -p "$HOME/.local/state/sys-watchdog" &amp;&amp; exec /usr/bin/nice -n 10 "$HOME/bin/sys-watchdog" &gt;&gt; "$HOME/.local/state/sys-watchdog/launchd.log" 2&gt;&amp;1</string>
+        <string>export PATH="$HOME/.local/share/mise/shims:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"; mkdir -p "$HOME/.local/state/sys-watchdog" &amp;&amp; exec /usr/bin/nice -n 10 "$HOME/bin/sys-watchdog" &gt;&gt; "$HOME/.local/state/sys-watchdog/launchd.log" 2&gt;&amp;1</string>
     </array>
 
     <key>StartInterval</key>

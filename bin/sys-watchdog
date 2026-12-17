@@ -215,7 +215,7 @@ module SysWatchdog
     end
 
     def detect_ram_gb
-      out, st = Open3.capture2("sysctl", "-n", "hw.memsize")
+      out, st = Open3.capture2("/usr/sbin/sysctl", "-n", "hw.memsize")
       return 64.0 unless st.success? && !out.strip.empty?
 
       out.strip.to_f / (1024.0**3)
@@ -254,7 +254,7 @@ module SysWatchdog
     def collect_processes
       return @collectors[:processes].call if @collectors[:processes]
 
-      out, st = Open3.capture2("ps", "-axo", "pid=,ppid=,pgid=,rss=,pcpu=,etime=,user=,args=")
+      out, st = Open3.capture2("/bin/ps", "-axo", "pid=,ppid=,pgid=,rss=,pcpu=,etime=,user=,args=")
       return [] unless st.success?
 
       SysWatchdog.parse_ps(out, user: @config[:user])
@@ -263,14 +263,14 @@ module SysWatchdog
     def collect_swap_gb
       return @collectors[:swap_gb].call if @collectors[:swap_gb]
 
-      out, st = Open3.capture2("sysctl", "-n", "vm.swapusage")
+      out, st = Open3.capture2("/usr/sbin/sysctl", "-n", "vm.swapusage")
       st.success? ? SysWatchdog.parse_swap_gb(out) : 0.0
     end
 
     def collect_battery
       return @collectors[:battery].call if @collectors[:battery]
 
-      out, st = Open3.capture2("pmset", "-g", "batt")
+      out, st = Open3.capture2("/usr/bin/pmset", "-g", "batt")
       st.success? ? SysWatchdog.parse_battery(out) : nil
     end
 
