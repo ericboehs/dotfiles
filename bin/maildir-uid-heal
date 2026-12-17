@@ -9,9 +9,12 @@
 # "Maildir error: duplicate UID N" until someone renames a file by hand
 # (personal/Archive was wedged 2026-12-13 to 12-16 this way).
 #
-# For each UID that appears more than once in a folder, the file delivered
-# first (the oldest leading timestamp in its name) keeps the UID; the others
-# lose ",U=N", so mbsync treats them as new local messages and uploads them.
+# For each UID that appears more than once in a folder, every file with it
+# loses ",U=N", so mbsync treats them all as new local messages and uploads
+# them. Delivery time can't tell which file really owns N (an old INBOX
+# message can be moved onto a newer Archive UID), and giving N to the wrong
+# file would let the server's flags and deletions hit the wrong message; the
+# worst case here is one extra copy on the server.
 #
 # Usage: maildir-uid-heal [ROOT]   (default ~/Mail). Prints one line per rename.
 
@@ -32,9 +35,6 @@ module MaildirUidHeal
     found.sort
   end
 
-  def stamp(name)
-    name[/\A\d+/].to_i
-  end
 
   # Returns [[from, to], ...] for one Maildir folder, renaming unless dry.
   def heal(folder, dry: false)
@@ -47,11 +47,15 @@ module MaildirUidHeal
     by_uid.each_value do |same|
       next if same.size < 2
 
-      same.sort_by { [stamp(File.basename(_1)), File.basename(_1)] }.drop(1).each do |path|
+      same.sort_by { File.basename(_1) }.each do |path|
         target = File.join(File.dirname(path), File.basename(path).sub(UID, ''))
         next if File.exist?(target)
 
-        File.rename(path, target) unless dry
+        begin
+          File.rename(path, target) unless dry
+        rescue Errno::ENOENT
+          next
+        end
         renames << [path, target]
       end
     end
