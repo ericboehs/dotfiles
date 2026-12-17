@@ -931,6 +931,29 @@ SH
   else
     fail "sync_to filelist: --from0 (line ${from0_line:-missing}) must come before --include-from (line ${incfrom_line:-missing}) on rsync's argv"
   fi
+  # A remote that answers the version probe with a non-3.x rsync (openrsync) is refused before
+  # rsync ever runs.
+  mkdir -p "$work/oldstubs"
+  printf '#!/bin/bash\nshift\n[ "$1" = true ] && exit 0\ncase $1 in *--version) printf "openrsync: protocol version 29\n"; exit 0 ;; esac\nexit 0\n' > "$work/oldstubs/ssh"
+  chmod +x "$work/oldstubs/ssh"
+  mv "$work/rsync.argv" "$work/rsync.argv.keep"
+  if (
+    source "$here/remote.sh"
+    # shellcheck disable=SC2034 # read via remote.sh's "${SSH[@]}" after sourcing
+    SSH=("$work/oldstubs/ssh")
+    # shellcheck disable=SC2031 # scoped to this subshell only
+    PATH="$work/stubs:$PATH"
+    RBUILD_RSYNC="$work/stubs/rsync"
+    export SYNC_TEST_WORK="$work"
+    sync_to fakehost "$repo" sync2old
+  ) 2>/dev/null; then
+    fail "sync_to: a non-3.x remote rsync was accepted"
+  elif [ -e "$work/rsync.argv" ]; then
+    fail "sync_to: rsync ran against a non-3.x remote rsync"
+  else
+    pass "sync_to: a non-3.x remote rsync is refused before rsync runs"
+  fi
+  mv "$work/rsync.argv.keep" "$work/rsync.argv"
   # The stub above copies the raw (NUL-terminated, --from0) include file as-is; convert it to one
   # path per line here so the assertions below can keep using ordinary line-oriented grep.
   [ -f "$work/rsync.include" ] && tr '\0' '\n' < "$work/rsync.include" > "$work/rsync.include.lines"
