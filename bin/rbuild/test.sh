@@ -455,6 +455,11 @@ test_to_nextest() {
   expect_nextest - test -p
   expect_nextest - build -p x
   expect_nextest - clippy -p x -- -D warnings
+  # args_look_secret: a FOO=secret argument anywhere, not only first, hides the args.
+  source "$here/nextest.sh"
+  args_look_secret nextest run -p x FOO=hunter2 && pass "args_look_secret: later FOO= argument" || fail "args_look_secret missed a later FOO= argument"
+  args_look_secret nextest run -p x -Hghp_FAKE && pass "args_look_secret: glued -H token" || fail "args_look_secret missed a glued -H token"
+  args_look_secret nextest run -p botsun-front --ask-me && fail "args_look_secret: plain --ask-me flagged" || pass "args_look_secret: plain flags pass"
   # NEXTEST_TARGETED tells rcargo whether cargo test would have run doctests.
   source "$here/nextest.sh"
   to_nextest test -p x && [ "$NEXTEST_TARGETED" = 0 ] && pass "untargeted test -p leaves NEXTEST_TARGETED=0" || fail "untargeted test -p: NEXTEST_TARGETED=$NEXTEST_TARGETED"

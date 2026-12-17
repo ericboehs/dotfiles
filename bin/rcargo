@@ -37,10 +37,7 @@ if [ "${RCARGO_NEXTEST:-1}" != 0 ] && to_nextest "$@"; then
     # together, no `=`/`:`/space between them) is still redacted, but a plain word like `--ask-me`
     # (lowercase `a` after the `-`) no longer is, matching log.rb's own case-sensitive exact-case
     # token prefixes.
-    if printf '%s\n' "${NEXTEST[*]}" |
-      grep -qiE 'token|pass|secret|cred|auth|bearer|api[-_]?key|private[-_]?key|://[^/]*@|login|^[[:alnum:]_]+=' ||
-      printf '%s\n' "${NEXTEST[*]}" |
-      grep -qE '(^|[=:[:space:],]|-[[:upper:]])(gh[pousr]_|github_pat_|xox[a-z]-|xapp-|sk-|[sr]k_(live|test)_|glpat-|AKIA|ASIA|eyJ|AIza)'; then
+    if args_look_secret "${NEXTEST[@]}"; then
       echo "rcargo: running cargo nextest (args omitted, look credential-shaped; RCARGO_NEXTEST=0 for plain cargo test)" >&2
     else
       echo "rcargo: running cargo ${NEXTEST[*]} (RCARGO_NEXTEST=0 for plain cargo test)" >&2

@@ -60,3 +60,12 @@ has_doctests() {
   grep -rqE --include='*.rs' --exclude-dir=target \
     -e '^[[:space:]]*//[/!].*```' -e 'doc[[:space:]]*=[[:space:]]*include_str!' "$1/rust" 2>/dev/null
 }
+
+# args_look_secret ARGS...: true when any argument looks like a credential (see bin/rcargo's
+# banner). One argument per line, so `^` anchors each argument, not only the first.
+args_look_secret() {
+  printf '%s\n' "$@" |
+    grep -qiE 'token|pass|secret|cred|auth|bearer|api[-_]?key|private[-_]?key|://[^/]*@|login|^[[:alnum:]_]+=' ||
+    printf '%s\n' "$@" |
+    grep -qE '(^|[=:[:space:],]|-[[:upper:]])(gh[pousr]_|github_pat_|xox[a-z]-|xapp-|sk-|[sr]k_(live|test)_|glpat-|AKIA|ASIA|eyJ|AIza)'
+}
