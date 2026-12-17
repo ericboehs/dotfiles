@@ -42,6 +42,11 @@ export PI_CACHE_RETENTION=long
 # page (pi-boehsline canvas; a running daemon restarts when this changes).
 export PI_CANVAS_THEME=system
 
+# pi-boehsline memory search uses the warm qmd HTTP server (launchd/com.qmd.mcp.plist)
+# only when this names it; unset, it shells out to the qmd CLI. A host without the
+# server just falls back to the CLI after a refused connection.
+export QMD_MCP_URL=http://localhost:8181/mcp
+
 # Machine-local env, the .zshenv counterpart to .zshrc's .zshrc.local. It has to
 # be here rather than there because the things that need it are not interactive:
 # a work box's AWS profile and gov-cloud regions, a Homebrew prefix that only
