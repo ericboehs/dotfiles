@@ -553,24 +553,44 @@ module SysWatchdog
       json = JSON.generate(payload)
       path_env = "$HOME/.local/share/mise/shims:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 
-      out, st =
+      cmd, env =
         if @config[:host] == @config[:target_host]
           return false unless File.executable?(@config[:relay_path])
 
-          env = { "PATH" => "#{@config[:home]}/.local/share/mise/shims:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" }
-          Open3.capture2e(env, @config[:relay_path], "send", stdin_data: json)
+          [
+            [@config[:relay_path], "send"],
+            { "PATH" => "#{@config[:home]}/.local/share/mise/shims:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" }
+          ]
         else
           remote_cmd = "PATH=#{path_env} #{@config[:remote_relay_path]} send"
-          Open3.capture2e(
-            "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
-            "-o", "ClearAllForwardings=yes", @config[:target_host], remote_cmd,
-            stdin_data: json
-          )
+          [
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+             "-o", "ClearAllForwardings=yes", @config[:target_host], remote_cmd],
+            {}
+          ]
         end
 
-      return false unless st.success?
+      # pi-agent-link-relay treats stdin EOF before reply as client cancellation,
+      # so keep stdin open until the JSON reply line arrives on stdout.
+      reply_line = nil
+      err_text = +""
+      status = nil
+      Open3.popen3(env, *cmd) do |stdin, stdout, stderr, wait_thr|
+        stdin.write("#{json}\n")
+        stdin.flush
+        ready = IO.select([stdout], nil, nil, 15)
+        reply_line = stdout.gets if ready
+        stdin.close unless stdin.closed?
+        err_text << stderr.read.to_s
+        status = wait_thr.value
+      end
 
-      parsed = JSON.parse(out.lines.last.to_s)
+      unless status&.success? && reply_line
+        log_line("deliver failed (exit=#{status&.exitstatus}): #{err_text.strip}")
+        return false
+      end
+
+      parsed = JSON.parse(reply_line)
       parsed["ok"] == true
     rescue StandardError => e
       log_line("deliver error: #{e.class}: #{e.message}")
