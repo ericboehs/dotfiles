@@ -93,7 +93,13 @@ class SysWatchdogTest < Minitest::Test
     orphans = (1..6).map do |i|
       { pid: 1000 + i, ppid: 1, pgid: 1000 + i, rss_gb: 0.01, pcpu: 99.0, etime_s: 90, etime: "01:30", user: "Eric.Boehs", cmd: "sh -c while :; do :; done" }
     end
-    cols = { processes: -> { orphans }, swap_gb: -> { 0.0 }, battery: -> { nil }, wals: -> { [] } }
+    gui_app = { pid: 2550, ppid: 1, pgid: 2550, rss_gb: 0.2, pcpu: 85.0, etime_s: 9000, etime: "02:30:00", user: "Eric.Boehs", cmd: "/Applications/Slack.app/Contents/MacOS/Slack" }
+
+    # GUI .app bundle with ppid=1 must not trigger orphan_cpu
+    gui_only = make_runner(now: 1000, collectors: { processes: -> { [gui_app] }, swap_gb: -> { 0.0 }, battery: -> { nil }, disk: -> { nil }, wals: -> { [] } }).run
+    assert_empty gui_only[:anomalies]
+
+    cols = { processes: -> { orphans }, swap_gb: -> { 0.0 }, battery: -> { nil }, disk: -> { nil }, wals: -> { [] } }
 
     make_runner(host: "gfew", now: 1000, collectors: cols).run
     make_runner(host: "gfew", now: 1060, collectors: cols).run

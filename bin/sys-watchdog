@@ -61,6 +61,8 @@ module SysWatchdog
   ].freeze
 
   ORPHAN_SHELL_RE = %r{(?:\A|/)(?:sh|bash|zsh|dash|ruby|node|python3?)(?:\s|\z)}i
+  # On macOS, launchd spawns every GUI app with ppid=1; they are not orphans.
+  MACOS_GUI_APP_RE = %r{(?:\A|/)(?:System/|Users/[^/]+/)?Applications/[^/]+\.app/Contents/}
 
   DEFAULT_WAL_DIRS = [
     ".cache/qmd",
@@ -440,9 +442,9 @@ module SysWatchdog
         }
       end
 
-      # 2a. Orphaned busy-loop processes (ppid == 1)
+      # 2a. Orphaned busy-loop processes (ppid == 1, excluding macOS GUI .app bundles)
       busy_orphans = procs.select do |p|
-        p[:ppid] == 1 && p[:pcpu] >= 50.0 && !allowlisted?(p[:cmd])
+        p[:ppid] == 1 && p[:pcpu] >= 50.0 && !allowlisted?(p[:cmd]) && !p[:cmd].match?(MACOS_GUI_APP_RE)
       end
       orphan_shells = busy_orphans.select { |p| p[:cmd].match?(ORPHAN_SHELL_RE) }
 
