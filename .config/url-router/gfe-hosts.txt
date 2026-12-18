@@ -4,7 +4,7 @@
 # - Optional path:    teams.microsoft.com/meet -> msteams (matches /meet and /meet/...)
 # - Subdomain glob:   *.va.gov   (matches sub.va.gov and a.b.va.gov, not bare va.gov)
 # - Local override:   !www.va.gov (same as `www.va.gov -> local`)
-# - Targets:          gfe (default), local (Safari), msteams (local Microsoft Teams.app)
+# - Targets:          gfe (default), gfe-msteams (Teams app on gfe), local (Safari), msteams (local Teams app)
 
 # Keep public VA sites and va.ghe.com local on e14
 !www.va.gov
@@ -13,13 +13,13 @@
 !va.ghe.com
 
 # Teams meeting links launch local Microsoft Teams.app directly (msteams://);
-# Teams chat, channel, and message links open on gfe.
+# Teams chat, channel, and message links launch Microsoft Teams.app on gfe (msteams://).
 teams.microsoft.com/meet -> msteams
 teams.microsoft.com/l/meetup-join -> msteams
+teams.microsoft.com -> gfe-msteams
 
 # VA SharePoint, internal VA portals, monitoring, and M365
 dvagov.sharepoint.com
 *.va.gov
 *.dynatrace-managed.com
 outlook.office365.com
-teams.microsoft.com

@@ -25,16 +25,17 @@ class UrlRouterTest < Minitest::Test
     assert_equal "gfe", match("https://vicbdc.prod.va.gov/admin")
     assert_equal "gfe", match("https://hrt424.dynatrace-managed.com/e/abc#problems")
     assert_equal "gfe", match("https://outlook.office365.com/owa/?ItemID=abc")
-    assert_equal "gfe", match("https://teams.microsoft.com/l/message/19:abc@thread.v2/1797602814889")
-    assert_equal "gfe", match("https://teams.microsoft.com/l/chat/19:abc@unq.gbl.spaces")
-    assert_equal "gfe", match("https://teams.microsoft.com/l/channel/19:abc@thread.tacv2/General")
-    assert_equal "gfe", match("https://teams.microsoft.com/v2/")
+    assert_equal "gfe-msteams", match("https://teams.microsoft.com/l/message/19:abc@thread.v2/1797602814889")
+    assert_equal "gfe-msteams", match("https://teams.microsoft.com/l/chat/19%3Ameeting_NTQyY2RlM2MtYjllNC00MGIwLTg1ODktNDljOTNhYzVhNjQx%40thread.v2/conversations?context=%7B%22contextType%22%3A%22chat%22%7D")
+    assert_equal "gfe-msteams", match("https://teams.microsoft.com/l/channel/19:abc@thread.tacv2/General")
+    assert_equal "gfe-msteams", match("https://teams.microsoft.com/v2/")
   end
 
   def test_teams_meeting_links_route_to_msteams_and_rewrite
     meet = "https://teams.microsoft.com/meet/260315734540902?p=sameGwZC7odkKDwrYG"
     join = "https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc%40thread.v2/0?context=%7b%7d"
     launcher = "https://teams.microsoft.com/dl/launcher/launcher.html?url=%2F_%23%2Fl%2Fmeetup-join%2F19%3Aabc%40thread.v2%2F0"
+    chat = "https://teams.microsoft.com/l/chat/19%3Ameeting_NTQyY2RlM2MtYjllNC00MGIwLTg1ODktNDljOTNhYzVhNjQx%40thread.v2/conversations?context=%7B%22contextType%22%3A%22chat%22%7D"
 
     assert_equal "msteams", match(meet)
     assert_equal "msteams", match(join)
@@ -47,6 +48,10 @@ class UrlRouterTest < Minitest::Test
     out, err, st = Open3.capture3(BINARY, "--rewrite-msteams", launcher)
     assert st.success?, err
     assert_equal "msteams://teams.microsoft.com/l/meetup-join/19:abc@thread.v2/0", out.strip
+
+    out, err, st = Open3.capture3(BINARY, "--rewrite-msteams", chat)
+    assert st.success?, err
+    assert_equal "msteams://teams.microsoft.com/l/chat/19%3Ameeting_NTQyY2RlM2MtYjllNC00MGIwLTg1ODktNDljOTNhYzVhNjQx%40thread.v2/conversations?context=%7B%22contextType%22%3A%22chat%22%7D", out.strip
   end
 
   def test_keeps_public_va_ghe_and_general_web_local

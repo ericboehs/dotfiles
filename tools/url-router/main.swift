@@ -3,6 +3,7 @@ import Foundation
 
 enum RouteTarget: String {
     case gfe
+    case gfeMsteams = "gfe-msteams"
     case local
     case msteams
 }
@@ -155,6 +156,8 @@ final class RouterAppDelegate: NSObject, NSApplicationDelegate {
             switch route(url: url, rules: rules) {
             case .gfe:
                 openOnGFE(url)
+            case .gfeMsteams:
+                openOnGFE(rewriteToMSTeams(url))
             case .msteams:
                 openInMSTeams(url)
             case .local:
