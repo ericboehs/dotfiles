@@ -1,4 +1,8 @@
-# URL Router (`URL Router.app`)
+<p align="center">
+  <img src="icon.png" width="128" height="128" alt="URL Router icon">
+</p>
+
+<h1 align="center">URL Router (<code>URL Router.app</code>)</h1>
 
 A tiny, zero-dependency native macOS default-browser router (~190 lines of Swift + a small Ruby SSH helper) that automatically routes matching links from your primary Mac to a remote Mac over SSH — and brings **Screen Sharing** to the front — while opening everything else locally in Safari (or directly in Microsoft Teams).
 
