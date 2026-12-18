@@ -61,7 +61,12 @@ for file in "${tracked[@]}"; do
   # compiled binary (bin/claude-code-proxy-or was a Mach-O until it moved to
   # archive/), and bash warns about the null bytes in a command substitution
   # otherwise.
-  shebang="$(head -c 512 "$file" 2>/dev/null | LC_ALL=C tr -d '\0' | head -1)"
+  #
+  # `read` from a process substitution rather than `| head -1`: when head exits
+  # after the first line, tr can die of SIGPIPE, and under pipefail that failed
+  # pipeline ended the whole script on Linux (macOS rarely loses the race).
+  shebang=""
+  IFS= read -r shebang < <(head -c 512 "$file" 2>/dev/null | LC_ALL=C tr -d '\0') || true
   case "$shebang" in
     '#!'*zsh*) skipped_zsh=$((skipped_zsh + 1)); continue ;;
     '#!'*bash* | '#!'*/bin/sh | '#!'*env\ sh) ;;

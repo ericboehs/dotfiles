@@ -1,4 +1,11 @@
 #!/bin/bash
+# These are deliberate test patterns, so they're disabled for the whole file:
+#   SC1091  sources the scripts under test by a path built from $here; shell-lint checks them itself
+#   SC2030/SC2031  each case exports its stubs (HOME, PATH, ...) inside a ( ) subshell on purpose,
+#           so nothing leaks into the next case
+#   SC2015  `check && pass || fail`: pass only prints, so fail never runs after a pass
+#   SC2016  printf/sh -c strings carry a literal $ for the stub or the shell under test to expand
+# shellcheck disable=SC1091,SC2015,SC2016,SC2030,SC2031
 # Lightweight, network-free regression tests for the P1s found in the nightly review of
 # bin/rcargo, bin/rtest and bin/rbuild/remote.sh:
 #   1. an argument containing ' and $(...) must survive two nested shells (ssh's login shell,

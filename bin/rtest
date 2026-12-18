@@ -13,6 +13,7 @@
 # See bin/rbuild/remote.sh for what gfew and coop need set up to be usable as build hosts.
 set -uo pipefail
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/rbuild
+# shellcheck disable=SC1091 # built from $here at runtime; bin/shell-lint checks bin/rbuild/*.sh on their own
 source "$here/remote.sh"
 log_start rtest "${@:2}"
 root=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "rtest: not in a git worktree" >&2; exit 2; }
@@ -37,7 +38,7 @@ name_ok "$name" || { echo "rtest: worktree dir name '$name' isn't safe for a rem
 [ $# -gt 0 ] || { sed -n '2,9p' "$0"; exit 2; }
 
 run_local() {
-  cd "$root"
+  cd "$root" || return 2
   case $1 in bin/contract) export BUNDLE_PATH=${BUNDLE_PATH:-$HOME/.cache/botsun-neutral-bundle} ;;
              *) export BUNDLE_PATH=${BUNDLE_PATH:-$HOME/Code/github.com/ericboehs/botsun/.bundle/bundle} ;; esac
   if [ "$reruns" -gt 0 ]; then
@@ -67,9 +68,11 @@ if remote_only; then
   case ${RTEST_HOST:-} in gfew|coop) order=("$RTEST_HOST") ;; *) order=(gfew coop) ;; esac
   wait_remote "${order[@]}"
 else
-  pick_host ${RTEST_HOST:-gfew coop} local
+  read -ra hosts <<< "${RTEST_HOST:-gfew coop}" # a space-separated host list
+  pick_host "${hosts[@]}" local
 fi
 log_phase
+# shellcheck disable=SC2153 # HOST is set by pick_host/wait_remote in bin/rbuild/remote.sh
 host=$HOST
 echo "rtest: $host" >&2
 [ "$host" = none ] && { echo "rtest: no gfew/coop slot within ${RBUILD_WAIT:-3600}s (remote only, not running on e14)" >&2; exit 75; }

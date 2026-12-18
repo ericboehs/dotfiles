@@ -18,7 +18,9 @@ if [[ $# == 1 && $1 == --hosts ]]; then
   exit 0
 fi
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/rbuild
+# shellcheck disable=SC1091 # built from $here at runtime; bin/shell-lint checks bin/rbuild/*.sh on their own
 source "$here/remote.sh"
+# shellcheck disable=SC1091 # built from $here at runtime; bin/shell-lint checks bin/rbuild/*.sh on their own
 source "$here/nextest.sh"
 if [ "${RCARGO_NEXTEST:-1}" != 0 ] && to_nextest "$@"; then
   root_for_doctests=$(git rev-parse --show-toplevel 2>/dev/null)
@@ -102,10 +104,12 @@ else
   pick_host "${order[@]}"
 fi
 log_phase
+# shellcheck disable=SC2153 # HOST is set by pick_host/wait_remote in bin/rbuild/remote.sh
 host=$HOST
 [ "$host" = none ] && { echo "rcargo: no gfew/coop slot within ${RBUILD_WAIT:-3600}s (remote only, not running on e14)" >&2; exit 75; }
 echo "rcargo: $host" >&2
 if [ "$host" = local ]; then
+  # shellcheck disable=SC1091 # built from $here at runtime
   cd "$root/rust" && source "$here/cargo-env.sh"
   [ -n "${CONTRACT_FRONT:-}${CONTRACT_STRICT:-}" ] && export BUNDLE_PATH=${BUNDLE_PATH:-$HOME/.cache/botsun-neutral-bundle}
   log_phase run

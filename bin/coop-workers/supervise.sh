@@ -75,6 +75,8 @@ n=0
 for model in "${models[@]}"; do
   if [ "$n" -gt 0 ]; then
     for f in jsonl err exit; do [ -f "$d/$name.$f" ] && mv "$d/$name.$f" "$d/$name.prev$n.$f"; done
+    # The backticks are literal Markdown for the model, not command substitution
+    # shellcheck disable=SC2016
     grep -q "a previous attempt" "$d/$name.md" ||
       printf '\n\nNote: a previous attempt by another model stopped before finishing and may have left uncommitted changes in this worktree. Start by reviewing `git status` and `git diff`, keep what is right, fix what is not, and finish the task.\n' >> "$d/$name.md"
     log "moving on to $model"

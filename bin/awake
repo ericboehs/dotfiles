@@ -68,12 +68,12 @@ dim_display() {
     if command -v m1ddc >/dev/null 2>&1; then
         m1ddc set brightness 0 >/dev/null 2>&1 || true
     fi
-    # Internal + Apple displays: 16x brightness-down (F1).
+    # Internal + Apple displays: BRIGHTNESS_STEPS x brightness-down (F1).
     # Framebuffer stays alive, so screenshots/AX keep working — unlike display sleep.
-    osascript -e 'tell application "System Events" to repeat 16 times
+    osascript -e "tell application \"System Events\" to repeat $BRIGHTNESS_STEPS times
         key code 122
         delay 0.05
-    end repeat' >/dev/null 2>&1 || true
+    end repeat" >/dev/null 2>&1 || true
 }
 
 brighten_display() {
@@ -85,10 +85,10 @@ brighten_display() {
     if command -v m1ddc >/dev/null 2>&1; then
         m1ddc set brightness 100 >/dev/null 2>&1 || true
     fi
-    osascript -e 'tell application "System Events" to repeat 16 times
+    osascript -e "tell application \"System Events\" to repeat $BRIGHTNESS_STEPS times
         key code 120
         delay 0.05
-    end repeat' >/dev/null 2>&1 || true
+    end repeat" >/dev/null 2>&1 || true
 }
 
 restore_if_dark() {
@@ -151,11 +151,7 @@ cmd_stop() {
     restore_if_dark
     stop_caffeinate
     rm -f "$PIDFILE"
-    if [[ -n "${1:-}" ]]; then
-        echo "awake: stopped"
-    else
-        echo "awake: stopped"
-    fi
+    echo "awake: stopped"
 }
 
 cmd_dark() {
