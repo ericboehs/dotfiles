@@ -26,4 +26,4 @@ launchd/com.ericboehs.sys-watchdog.plist ~/Library/LaunchAgents/               e
 # Collections point at e14's Vault, Mail and checkouts; qmd rewrites the file
 # through the link (writeFileSync), but drops YAML comments when it does.
 .config/qmd/index.yml                   ~/.config/qmd/index.yml                e14
-.config/url-router/gfe-hosts.txt        ~/.config/url-router/gfe-hosts.txt     e14
+.config/url-router/rules.txt           ~/.config/url-router/rules.txt         e14

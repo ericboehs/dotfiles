@@ -1,0 +1,33 @@
+# Routing rules for URL Router.app (~/.config/url-router/rules.txt).
+# Rules are evaluated top-to-bottom; first match wins.
+#
+# Settings:
+#   remote-host <ssh-alias>       SSH host alias for the remote Mac
+#   remote-browser <app-name>     Optional: pin a specific browser on the remote Mac
+#
+# Rule syntax:
+#   host.example.com              Exact host -> remote (default)
+#   *.example.com                 Subdomain wildcard -> remote
+#   host.example.com/prefix       Host + path prefix (also inspects Teams /dl/launcher)
+#   !host.example.com             Shorthand for `host.example.com -> local`
+#   <rule> -> <target>            Targets: remote | remote-msteams | local | msteams
+
+remote-host gfew
+
+# Keep public VA sites and va.ghe.com local on e14
+!www.va.gov
+!va.gov
+!api.va.gov
+!va.ghe.com
+
+# Teams meeting links launch local Microsoft Teams.app directly (msteams://);
+# Teams chat, channel, and message links launch Microsoft Teams.app on the remote Mac.
+teams.microsoft.com/meet -> msteams
+teams.microsoft.com/l/meetup-join -> msteams
+teams.microsoft.com -> remote-msteams
+
+# VA SharePoint, internal VA portals, monitoring, and M365
+dvagov.sharepoint.com
+*.va.gov
+*.dynatrace-managed.com
+outlook.office365.com

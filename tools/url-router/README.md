@@ -4,9 +4,9 @@
 
 <h1 align="center">URL Router (<code>URL Router.app</code>)</h1>
 
-A tiny, zero-dependency native macOS default-browser router (~190 lines of Swift + a small Ruby SSH helper) that automatically routes matching links from your primary Mac to a remote Mac over SSH — and brings **Screen Sharing** to the front — while opening everything else locally in Safari (or directly in Microsoft Teams).
+A tiny, zero-dependency native macOS default-browser router (~200 lines of Swift + a small Ruby SSH helper) that automatically routes matching links from your primary Mac to a remote Mac over SSH — and brings **Screen Sharing** to the front — while opening everything else locally in Safari (or directly in Microsoft Teams).
 
-Built for a two-Mac workflow (e.g., personal/dev Mac + remote corporate/work Mac accessed via macOS Screen Sharing) where you want SharePoint, internal portals, Outlook, and Teams chat links clicked in Slack/terminal/notes to open seamlessly on the remote Mac without copy-pasting URLs.
+Built for a two-Mac workflow (e.g., personal/dev Mac + remote work Mac accessed via macOS Screen Sharing) where you want SharePoint, internal portals, Outlook, and Teams chat links clicked in Slack/terminal/notes to open seamlessly on the remote Mac without copy-pasting URLs.
 
 ## Features
 
@@ -26,14 +26,14 @@ Built for a two-Mac workflow (e.g., personal/dev Mac + remote corporate/work Mac
 | `tools/url-router/Info.plist` | Bundle metadata declaring `http`/`https` + `public.html` (required by macOS for Default Web Browser) |
 | `tools/url-router/make-icon.swift` | CoreGraphics generator for `AppIcon.icns` |
 | `bin/build-url-router` | Compiles, generates icon, ad-hoc signs, and registers `~/Applications/URL Router.app` |
-| `bin/open-on-gfe` | SSH helper that opens a URL on the remote Mac and focuses Screen Sharing |
-| `.config/url-router/gfe-hosts.txt` | Plain-text routing rules (`~/.config/url-router/gfe-hosts.txt`) |
+| `bin/open-on-remote` | SSH helper that opens a URL on the remote Mac and focuses Screen Sharing |
+| `.config/url-router/rules.txt` | Plain-text host setting and routing rules (`~/.config/url-router/rules.txt`) |
 | `test/url-router_test.rb` | Minitest suite testing the compiled binary and URL rewrites |
 
 ## Prerequisites
 
 - macOS 14+ with Xcode Command Line Tools (`swiftc`, `codesign`, `iconutil`)
-- Passwordless SSH (`BatchMode=yes`) to your remote Mac configured in `~/.ssh/config` (default host alias: `gfew`, overridable via `GFE_OPEN_HOST`)
+- Passwordless SSH (`BatchMode=yes`) to your remote Mac configured in `~/.ssh/config`
 - Remote Login enabled on the remote Mac (`System Settings → General → Sharing → Remote Login`)
 
 ## Setup
@@ -44,15 +44,21 @@ Built for a two-Mac workflow (e.g., personal/dev Mac + remote corporate/work Mac
    ```
    This builds `~/Applications/URL Router.app` and registers it with LaunchServices.
 
-2. **Create or edit `~/.config/url-router/gfe-hosts.txt`** (first match wins):
+2. **Create or edit `~/.config/url-router/rules.txt`** (first match wins):
    ```txt
+   # SSH host alias from ~/.ssh/config
+   remote-host work-mac
+
+   # Optional: pin a specific browser on the remote Mac (default: remote Mac's default browser)
+   # remote-browser Microsoft Edge
+
    # Keep public sites local
    !www.example.com
 
    # Teams meetings launch local Microsoft Teams.app; chats launch Teams on the remote Mac
    teams.microsoft.com/meet -> msteams
    teams.microsoft.com/l/meetup-join -> msteams
-   teams.microsoft.com -> gfe-msteams
+   teams.microsoft.com -> remote-msteams
 
    # Route corporate SharePoint and internal portals to the remote Mac
    corp.sharepoint.com
@@ -61,11 +67,13 @@ Built for a two-Mac workflow (e.g., personal/dev Mac + remote corporate/work Mac
    ```
 
    **Rule syntax:**
-   - `host.example.com` — exact host match (routes to `gfe` by default)
+   - `remote-host <ssh-alias>` — SSH host alias for the remote Mac
+   - `remote-browser <app>` — optional browser app name on the remote Mac
+   - `host.example.com` — exact host match (routes to `remote` by default)
    - `*.example.com` — subdomain wildcard (`sub.example.com` and `a.b.example.com`, not bare `example.com`)
    - `host.example.com/prefix` — optional path prefix (`/prefix` and `/prefix/...`; also inspects Teams `/dl/launcher?url=...` wrappers)
    - `!host.example.com` — shorthand for `host.example.com -> local`
-   - Explicit targets via `->`: `gfe` (remote default browser), `gfe-msteams` (`msteams://` on remote Mac), `local` (local Safari), `msteams` (`msteams://` in local Microsoft Teams.app)
+   - Explicit targets via `->`: `remote` (remote default browser), `remote-msteams` (`msteams://` on remote Mac), `local` (local Safari), `msteams` (`msteams://` in local Microsoft Teams.app)
 
 3. **Set as your default browser:**
    Open **System Settings → Desktop & Dock → Default web browser** and choose **URL Router**.
@@ -83,12 +91,13 @@ ruby test/url-router_test.rb
 Test end-to-end before switching your default browser:
 ```sh
 open -a "$HOME/Applications/URL Router.app" "https://corp.sharepoint.com/sites/Team"
-open-on-gfe "https://corp.sharepoint.com/sites/Team"
+open-on-remote --host work-mac "https://corp.sharepoint.com/sites/Team"
 ```
 
 Optional environment variables:
-- `GFE_OPEN_HOST` — SSH host alias for the remote Mac (default: `gfew`)
-- `GFE_OPEN_BROWSER` — pin a specific browser app on the remote Mac (e.g. `Microsoft Edge` or `Safari`)
-- `GFE_OPEN_TIMEOUT` — SSH `ConnectTimeout` in seconds (default: `5`)
-- `URL_ROUTER_CONFIG` — override rules file path (default: `~/.config/url-router/gfe-hosts.txt`)
+- `URL_ROUTER_CONFIG` — override rules file path (default: `~/.config/url-router/rules.txt`)
+- `URL_ROUTER_REMOTE_CMD` — override remote opener executable (default: `~/bin/open-on-remote`)
+- `URL_ROUTER_REMOTE_HOST` — fallback SSH host alias when `remote-host` is omitted
+- `URL_ROUTER_REMOTE_BROWSER` — fallback remote browser app name when `remote-browser` is omitted
+- `URL_ROUTER_REMOTE_TIMEOUT` — SSH `ConnectTimeout` in seconds (default: `5`)
 - `URL_ROUTER_LOCAL_BROWSER` — override local browser path (default: Safari via `com.apple.Safari`)

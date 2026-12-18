@@ -2,8 +2,8 @@ import AppKit
 import Foundation
 
 enum RouteTarget: String {
-    case gfe
-    case gfeMsteams = "gfe-msteams"
+    case remote
+    case remoteMsteams = "remote-msteams"
     case local
     case msteams
 }
@@ -34,18 +34,43 @@ struct HostRule {
     }
 }
 
-func loadRules(from path: String) -> [HostRule] {
+struct RouterConfig {
+    let remoteHost: String?
+    let remoteBrowser: String?
+    let rules: [HostRule]
+}
+
+func loadConfig(from path: String) -> RouterConfig {
     guard let content = try? String(contentsOfFile: path, encoding: .utf8) else {
-        return []
+        return RouterConfig(remoteHost: nil, remoteBrowser: nil, rules: [])
     }
+    var remoteHost: String?
+    var remoteBrowser: String?
     var rules: [HostRule] = []
+
     for rawLine in content.components(separatedBy: .newlines) {
         let stripped = rawLine.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first
             .map(String.init) ?? ""
-        var line = stripped.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if line.isEmpty { continue }
+        let trimmed = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { continue }
 
-        var target: RouteTarget = .gfe
+        // Directives preserve value casing (e.g., "Microsoft Edge" or SSH host alias)
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("remote-host ") || lower.hasPrefix("remote-host=") {
+            let val = String(trimmed.dropFirst("remote-host".count))
+                .trimmingCharacters(in: CharacterSet(charactersIn: " =:\t"))
+            if !val.isEmpty { remoteHost = val }
+            continue
+        }
+        if lower.hasPrefix("remote-browser ") || lower.hasPrefix("remote-browser=") {
+            let val = String(trimmed.dropFirst("remote-browser".count))
+                .trimmingCharacters(in: CharacterSet(charactersIn: " =:\t"))
+            if !val.isEmpty { remoteBrowser = val }
+            continue
+        }
+
+        var line = lower
+        var target: RouteTarget = .remote
         if let arrow = line.range(of: "->") {
             let rhs = line[arrow.upperBound...].trimmingCharacters(in: .whitespaces)
             guard let parsed = RouteTarget(rawValue: rhs) else { continue }
@@ -79,7 +104,7 @@ func loadRules(from path: String) -> [HostRule] {
             rules.append(HostRule(target: target, wildcard: false, hostPattern: hostPart, pathPrefix: pathPrefix))
         }
     }
-    return rules
+    return RouterConfig(remoteHost: remoteHost, remoteBrowser: remoteBrowser, rules: rules)
 }
 
 func route(url: URL, rules: [HostRule]) -> RouteTarget {
@@ -95,7 +120,7 @@ func route(url: URL, rules: [HostRule]) -> RouteTarget {
     return .local
 }
 
-/// Converts a Teams meeting https:// URL (including /dl/launcher wrappers) into msteams://
+/// Converts a Teams https:// URL (including /dl/launcher wrappers) into msteams://
 func rewriteToMSTeams(_ url: URL) -> URL {
     let host = url.host ?? "teams.microsoft.com"
     if url.path.lowercased().hasPrefix("/dl/launcher"),
@@ -123,12 +148,12 @@ final class RouterAppDelegate: NSObject, NSApplicationDelegate {
 
     private var configPath: String {
         ProcessInfo.processInfo.environment["URL_ROUTER_CONFIG"]
-            ?? "\(home)/.config/url-router/gfe-hosts.txt"
+            ?? "\(home)/.config/url-router/rules.txt"
     }
 
-    private var gfeOpenerPath: String {
-        ProcessInfo.processInfo.environment["URL_ROUTER_GFE_CMD"]
-            ?? "\(home)/bin/open-on-gfe"
+    private var remoteOpenerPath: String {
+        ProcessInfo.processInfo.environment["URL_ROUTER_REMOTE_CMD"]
+            ?? "\(home)/bin/open-on-remote"
     }
 
     private var localBrowserURL: URL {
@@ -149,15 +174,15 @@ final class RouterAppDelegate: NSObject, NSApplicationDelegate {
 
     func application(_ application: NSApplication, open urls: [URL]) {
         receivedURLs = true
-        let rules = loadRules(from: configPath)
+        let cfg = loadConfig(from: configPath)
         var localURLs: [URL] = []
 
         for url in urls {
-            switch route(url: url, rules: rules) {
-            case .gfe:
-                openOnGFE(url)
-            case .gfeMsteams:
-                openOnGFE(rewriteToMSTeams(url))
+            switch route(url: url, rules: cfg.rules) {
+            case .remote:
+                openOnRemote(url, config: cfg)
+            case .remoteMsteams:
+                openOnRemote(rewriteToMSTeams(url), config: cfg)
             case .msteams:
                 openInMSTeams(url)
             case .local:
@@ -172,19 +197,27 @@ final class RouterAppDelegate: NSObject, NSApplicationDelegate {
         scheduleShutdown(delay: 0.4)
     }
 
-    private func openOnGFE(_ url: URL) {
+    private func openOnRemote(_ url: URL, config: RouterConfig) {
         group.enter()
-        queue.async { [gfeOpenerPath] in
+        queue.async { [remoteOpenerPath] in
             defer { self.group.leave() }
             let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: gfeOpenerPath)
-            proc.arguments = [url.absoluteString]
+            proc.executableURL = URL(fileURLWithPath: remoteOpenerPath)
+            var cmdArgs: [String] = []
+            if let host = config.remoteHost {
+                cmdArgs += ["--host", host]
+            }
+            if let browser = config.remoteBrowser {
+                cmdArgs += ["--browser", browser]
+            }
+            cmdArgs += ["--", url.absoluteString]
+            proc.arguments = cmdArgs
             proc.environment = ProcessInfo.processInfo.environment
             do {
                 try proc.run()
                 proc.waitUntilExit()
             } catch {
-                fputs("url-router: failed to launch \(gfeOpenerPath): \(error)\n", stderr)
+                fputs("url-router: failed to launch \(remoteOpenerPath): \(error)\n", stderr)
             }
         }
     }
@@ -236,16 +269,27 @@ final class RouterAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-// CLI test mode: `url-router --match [--config PATH] <url>`
-//                `url-router --rewrite-msteams <url>`
+// CLI test modes:
+//   url-router --match [--config PATH] <url>
+//   url-router --remote-host [--config PATH]
+//   url-router --rewrite-msteams <url>
 let args = Array(CommandLine.arguments.dropFirst())
 if args.first == "--rewrite-msteams", args.count == 2, let url = URL(string: args[1]) {
     print(rewriteToMSTeams(url).absoluteString)
     exit(0)
 }
+if args.first == "--remote-host" {
+    var configPath = ProcessInfo.processInfo.environment["URL_ROUTER_CONFIG"]
+        ?? "\(FileManager.default.homeDirectoryForCurrentUser.path)/.config/url-router/rules.txt"
+    if args.count == 3, args[1] == "--config" {
+        configPath = args[2]
+    }
+    print(loadConfig(from: configPath).remoteHost ?? "")
+    exit(0)
+}
 if args.first == "--match" {
     var configPath = ProcessInfo.processInfo.environment["URL_ROUTER_CONFIG"]
-        ?? "\(FileManager.default.homeDirectoryForCurrentUser.path)/.config/url-router/gfe-hosts.txt"
+        ?? "\(FileManager.default.homeDirectoryForCurrentUser.path)/.config/url-router/rules.txt"
     var urlArg: String?
     var i = 1
     while i < args.count {
@@ -261,8 +305,8 @@ if args.first == "--match" {
         fputs("Usage: url-router --match [--config PATH] <url>\n", stderr)
         exit(2)
     }
-    let rules = loadRules(from: configPath)
-    print(route(url: url, rules: rules).rawValue)
+    let cfg = loadConfig(from: configPath)
+    print(route(url: url, rules: cfg.rules).rawValue)
     exit(0)
 }
 

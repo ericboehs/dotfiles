@@ -1,40 +1,49 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# Opens an HTTP(S) URL on the remote GFE Mac over SSH and brings Screen Sharing
-# to the front on e14. Passes the URL over stdin so query characters (&, %, ;,
-# $, quotes) are never interpreted by the remote shell, and uses an SSH
-# ControlMaster socket + detached remote `open` so clicks feel instantaneous.
+# Opens an HTTP(S) or msteams:// URL on a remote Mac over SSH and brings
+# macOS Screen Sharing to the front locally. Passes the URL over stdin so query
+# characters (&, %, ;, $, quotes) are never interpreted by the remote shell, and
+# uses an SSH ControlMaster socket + detached remote `open` so clicks feel instant.
 #
 # Usage:
-#   open-on-gfe <url>
-#   open-on-gfe --no-focus <url>
+#   open-on-remote [--host ALIAS] [--browser APP] [--no-focus] <url>
 #
 # Env:
-#   GFE_OPEN_HOST     SSH host alias (default: gfew)
-#   GFE_OPEN_BROWSER  Optional macOS app name on gfew (e.g. "Microsoft Edge" or "Safari")
-#   GFE_OPEN_TIMEOUT  SSH ConnectTimeout seconds (default: 5)
+#   URL_ROUTER_REMOTE_HOST     SSH host alias (overridden by --host)
+#   URL_ROUTER_REMOTE_BROWSER  Optional macOS app name on the remote Mac
+#   URL_ROUTER_REMOTE_TIMEOUT  SSH ConnectTimeout seconds (default: 5)
 
 require "fileutils"
 require "open3"
 require "uri"
 
 focus = true
+host = ENV["URL_ROUTER_REMOTE_HOST"].to_s.strip
+browser = ENV["URL_ROUTER_REMOTE_BROWSER"].to_s.strip
 args = ARGV.dup
+
 while args.first&.start_with?("--")
   flag = args.shift
   case flag
   when "--no-focus" then focus = false
+  when "--host" then host = args.shift.to_s.strip
+  when "--browser" then browser = args.shift.to_s.strip
   when "--" then break
   else
-    warn "open-on-gfe: unknown flag #{flag}"
+    warn "open-on-remote: unknown flag #{flag}"
     exit 2
   end
 end
 
 url = args.first.to_s.strip
 if url.empty?
-  warn "Usage: open-on-gfe [--no-focus] <http(s)-url>"
+  warn "Usage: open-on-remote [--host ALIAS] [--browser APP] [--no-focus] <url>"
+  exit 2
+end
+
+if host.empty?
+  warn "open-on-remote: no remote host set (pass --host ALIAS or set remote-host in rules.txt)"
   exit 2
 end
 
@@ -44,13 +53,11 @@ begin
     raise URI::InvalidURIError, "only http/https/msteams URLs supported"
   end
 rescue URI::InvalidURIError => e
-  warn "open-on-gfe: invalid URL: #{e.message}"
+  warn "open-on-remote: invalid URL: #{e.message}"
   exit 2
 end
 
-host = ENV.fetch("GFE_OPEN_HOST", "gfew")
-browser = ENV["GFE_OPEN_BROWSER"].to_s.strip
-timeout_s = ENV.fetch("GFE_OPEN_TIMEOUT", "5").to_i
+timeout_s = ENV.fetch("URL_ROUTER_REMOTE_TIMEOUT", "5").to_i
 
 # Keep Unix socket path short (macOS SUN_LEN limit is 104 bytes) in a private 0700 dir.
 sock_dir = "/tmp/url-router-#{Process.uid}"
@@ -59,15 +66,17 @@ File.chmod(0o700, sock_dir)
 control_path = File.join(sock_dir, "%h-%p")
 
 # Detach remote `open` with redirected FDs so ssh returns immediately instead of
-# waiting for Safari/Edge to finish loading or closing inherited pipes.
+# waiting for Safari/Edge/Teams to finish loading or closing inherited pipes.
+# Never pass `-a browser` for msteams:// URLs so Teams handles them natively.
+use_browser = !browser.empty? && parsed.scheme.downcase != "msteams"
 remote_cmd =
-  if browser.empty?
-    'IFS= read -r u && (/usr/bin/open -- "$u" </dev/null >/dev/null 2>&1 &)'
-  else
+  if use_browser
     'IFS= read -r app && IFS= read -r u && (/usr/bin/open -a "$app" -- "$u" </dev/null >/dev/null 2>&1 &)'
+  else
+    'IFS= read -r u && (/usr/bin/open -- "$u" </dev/null >/dev/null 2>&1 &)'
   end
 
-stdin_payload = browser.empty? ? "#{url}\n" : "#{browser}\n#{url}\n"
+stdin_payload = use_browser ? "#{browser}\n#{url}\n" : "#{url}\n"
 
 # Bring Screen Sharing forward right away when already running so the transition feels instant.
 if focus && system("/usr/bin/pgrep", "-xq", "Screen Sharing")
@@ -95,12 +104,12 @@ if status.success?
   exit 0
 end
 
-# Fallback on unreachable gfew: copy URL to clipboard and notify Eric so the click isn't lost.
+# Fallback on unreachable remote Mac: copy URL to clipboard and notify so the click isn't lost.
 Open3.capture2("/usr/bin/pbcopy", stdin_data: url) rescue nil
 msg = "Could not reach #{host} — URL copied to clipboard."
 system(
   "/usr/bin/osascript", "-e",
   "display notification #{msg.inspect} with title \"URL Router\""
 )
-warn "open-on-gfe: ssh to #{host} failed (#{err.lines.grep_v(/^bind \[/).join.strip})"
+warn "open-on-remote: ssh to #{host} failed (#{err.lines.grep_v(/^bind \[/).join.strip})"
 exit 1
