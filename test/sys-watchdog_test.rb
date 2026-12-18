@@ -237,6 +237,14 @@ class SysWatchdogTest < Minitest::Test
     assert_equal "cmd (untrusted): `foo bar`", SysWatchdog.untrusted_cmd("foo bar")
   end
 
+  def test_parse_ps_redacts_before_cutting_a_long_command
+    cmd = "tool #{'x' * 150} https://someuser:fakevalue123@example.test/path"
+    procs = SysWatchdog.parse_ps("123 1 123 1024 1.0 01:00 eric #{cmd}\n")
+    shown = procs.first[:cmd_display]
+    refute_includes shown, "fakeva"
+    assert_operator shown.length, :<=, 180
+  end
+
   def test_ram_alert_summary_redacts_and_labels_cmd_as_untrusted
     secret_proc = {
       pid: 777, ppid: 1, pgid: 777, rss_gb: 12.0, pcpu: 5.0, etime_s: 300, etime: "05:00",
@@ -360,16 +368,17 @@ class SysWatchdogTest < Minitest::Test
     assert_operator elapsed, :<, 4.0
   end
 
-  def test_save_state_tmp_file_refuses_to_follow_a_preexisting_symlink
+  def test_save_state_ignores_a_planted_tmp_symlink
     victim = File.join(@tmp, "victim.txt")
     File.write(victim, "victim-untouched\n")
     File.chmod(0o644, victim)
     File.symlink(victim, "#{@state}.tmp.#{Process.pid}")
 
     runner = make_runner(now: 1000, collectors: { processes: -> { [] }, swap_gb: -> { 0.0 }, battery: -> { nil }, wals: -> { [] } })
-    assert_raises(SystemCallError) { runner.send(:save_state, { "items" => {}, "battery" => {} }) }
+    runner.send(:save_state, { "items" => {}, "battery" => {} })
 
     assert_equal "victim-untouched\n", File.read(victim)
+    assert_equal 0o600, File.stat(@state).mode & 0o777
     assert_equal 0o644, File.stat(victim).mode & 0o777
   end
 

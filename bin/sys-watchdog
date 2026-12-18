@@ -24,6 +24,7 @@
 
 require "fileutils"
 require "json"
+require "securerandom"
 require "open3"
 require "optparse"
 require "socket"
@@ -293,7 +294,8 @@ module SysWatchdog
       pid, ppid, pgid, rss_kb, pcpu, etime, proc_user, cmd = parts
       next if user && proc_user != user
 
-      cmd_raw = cmd.to_s.gsub(/[\r\n\t]+/, " ").slice(0, 180)
+      cmd_full = cmd.to_s.gsub(/[\r\n\t]+/, " ")
+      cmd_raw = cmd_full.slice(0, 180)
       {
         pid: pid.to_i,
         ppid: ppid.to_i,
@@ -307,7 +309,8 @@ module SysWatchdog
         # Untrusted, redacted rendering for anything that leaves the process (alerts,
         # watchdog.log, state.json). `cmd` above (raw) is only used for internal matching
         # (allowlist basename, orphan-shell shape) and never written out.
-        cmd_display: SysWatchdog.redact_cmd(cmd_raw)
+        # Redacted before the cut, so a secret split at 180 chars can't leak its first half
+        cmd_display: SysWatchdog.redact_cmd(cmd_full).slice(0, 180)
       }
     end
   end
@@ -783,7 +786,7 @@ module SysWatchdog
 
     def save_state(state)
       FileUtils.mkdir_p(File.dirname(@config[:state_file]))
-      tmp = "#{@config[:state_file]}.tmp.#{Process.pid}"
+      tmp = "#{@config[:state_file]}.tmp.#{Process.pid}.#{SecureRandom.hex(4)}"
       # EXCL|NOFOLLOW so a predictable tmp name can't be raced into a symlink or an
       # existing file; the mode is 0600 from creation, with no window at the umask mode.
       File.open(tmp, File::WRONLY | File::CREAT | File::EXCL | File::NOFOLLOW, 0o600) do |f|
