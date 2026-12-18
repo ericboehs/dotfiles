@@ -1,8 +1,14 @@
 import AppKit
 import Foundation
 
+enum RouteTarget: String {
+    case gfe
+    case local
+    case msteams
+}
+
 struct HostRule {
-    let negate: Bool
+    let target: RouteTarget
     let wildcard: Bool
     let hostPattern: String
     let pathPrefix: String?
@@ -27,11 +33,6 @@ struct HostRule {
     }
 }
 
-enum RouteTarget: String {
-    case gfe
-    case local
-}
-
 func loadRules(from path: String) -> [HostRule] {
     guard let content = try? String(contentsOfFile: path, encoding: .utf8) else {
         return []
@@ -43,9 +44,14 @@ func loadRules(from path: String) -> [HostRule] {
         var line = stripped.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if line.isEmpty { continue }
 
-        var negate = false
-        if line.hasPrefix("!") {
-            negate = true
+        var target: RouteTarget = .gfe
+        if let arrow = line.range(of: "->") {
+            let rhs = line[arrow.upperBound...].trimmingCharacters(in: .whitespaces)
+            guard let parsed = RouteTarget(rawValue: rhs) else { continue }
+            target = parsed
+            line = String(line[..<arrow.lowerBound]).trimmingCharacters(in: .whitespaces)
+        } else if line.hasPrefix("!") {
+            target = .local
             line.removeFirst()
             line = line.trimmingCharacters(in: .whitespaces)
         }
@@ -66,10 +72,10 @@ func loadRules(from path: String) -> [HostRule] {
         if hostPart.hasPrefix("*.") {
             let suffix = String(hostPart.dropFirst(2))
             if !suffix.isEmpty {
-                rules.append(HostRule(negate: negate, wildcard: true, hostPattern: suffix, pathPrefix: pathPrefix))
+                rules.append(HostRule(target: target, wildcard: true, hostPattern: suffix, pathPrefix: pathPrefix))
             }
         } else if !hostPart.isEmpty {
-            rules.append(HostRule(negate: negate, wildcard: false, hostPattern: hostPart, pathPrefix: pathPrefix))
+            rules.append(HostRule(target: target, wildcard: false, hostPattern: hostPart, pathPrefix: pathPrefix))
         }
     }
     return rules
@@ -82,10 +88,29 @@ func route(url: URL, rules: [HostRule]) -> RouteTarget {
     }
     for rule in rules {
         if rule.matches(url: url, host: host) {
-            return rule.negate ? .local : .gfe
+            return rule.target
         }
     }
     return .local
+}
+
+/// Converts a Teams meeting https:// URL (including /dl/launcher wrappers) into msteams://
+func rewriteToMSTeams(_ url: URL) -> URL {
+    let host = url.host ?? "teams.microsoft.com"
+    if url.path.lowercased().hasPrefix("/dl/launcher"),
+       let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+       let wrapped = comps.queryItems?.first(where: { $0.name.lowercased() == "url" })?.value {
+        var inner = wrapped
+        if inner.hasPrefix("/_#") { inner = String(inner.dropFirst(3)) }
+        else if inner.hasPrefix("#") { inner = String(inner.dropFirst(1)) }
+        if !inner.hasPrefix("/") { inner = "/" + inner }
+        if let direct = URL(string: "msteams://\(host)\(inner)") {
+            return direct
+        }
+    }
+    var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+    comps?.scheme = "msteams"
+    return comps?.url ?? url
 }
 
 final class RouterAppDelegate: NSObject, NSApplicationDelegate {
@@ -126,6 +151,8 @@ final class RouterAppDelegate: NSObject, NSApplicationDelegate {
             switch route(url: url, rules: rules) {
             case .gfe:
                 openOnGFE(url)
+            case .msteams:
+                openInMSTeams(url)
             case .local:
                 localURLs.append(url)
             }
@@ -151,6 +178,28 @@ final class RouterAppDelegate: NSObject, NSApplicationDelegate {
                 proc.waitUntilExit()
             } catch {
                 fputs("url-router: failed to launch \(gfeOpenerPath): \(error)\n", stderr)
+            }
+        }
+    }
+
+    private func openInMSTeams(_ url: URL) {
+        let targetURL = rewriteToMSTeams(url)
+        group.enter()
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        if let teamsApp = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.microsoft.teams2") {
+            NSWorkspace.shared.open([targetURL], withApplicationAt: teamsApp, configuration: config) { _, err in
+                if let err = err {
+                    fputs("url-router: failed to open in Teams: \(err)\n", stderr)
+                }
+                self.group.leave()
+            }
+        } else {
+            NSWorkspace.shared.open(targetURL, configuration: config) { _, err in
+                if let err = err {
+                    fputs("url-router: failed to open msteams URL: \(err)\n", stderr)
+                }
+                self.group.leave()
             }
         }
     }
@@ -181,7 +230,12 @@ final class RouterAppDelegate: NSObject, NSApplicationDelegate {
 }
 
 // CLI test mode: `url-router --match [--config PATH] <url>`
+//                `url-router --rewrite-msteams <url>`
 let args = Array(CommandLine.arguments.dropFirst())
+if args.first == "--rewrite-msteams", args.count == 2, let url = URL(string: args[1]) {
+    print(rewriteToMSTeams(url).absoluteString)
+    exit(0)
+}
 if args.first == "--match" {
     var configPath = ProcessInfo.processInfo.environment["URL_ROUTER_CONFIG"]
         ?? "\(FileManager.default.homeDirectoryForCurrentUser.path)/.config/url-router/gfe-hosts.txt"

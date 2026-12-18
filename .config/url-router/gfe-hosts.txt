@@ -1,9 +1,10 @@
 # Hosts routed from e14 to gfew by URL Router.app (~/.config/url-router/gfe-hosts.txt).
 # Rules are evaluated top-to-bottom; first match wins.
 # - Exact host:       dvagov.sharepoint.com
-# - Optional path:    !teams.microsoft.com/meet (matches /meet and /meet/...)
+# - Optional path:    teams.microsoft.com/meet -> msteams (matches /meet and /meet/...)
 # - Subdomain glob:   *.va.gov   (matches sub.va.gov and a.b.va.gov, not bare va.gov)
-# - Local override:   !www.va.gov (forces local Safari even if a later wildcard matches)
+# - Local override:   !www.va.gov (same as `www.va.gov -> local`)
+# - Targets:          gfe (default), local (Safari), msteams (local Microsoft Teams.app)
 
 # Keep public VA sites and va.ghe.com local on e14
 !www.va.gov
@@ -11,10 +12,10 @@
 !api.va.gov
 !va.ghe.com
 
-# Teams meeting links stay local on e14 (guest join + mic/camera + meeting-capture);
+# Teams meeting links launch local Microsoft Teams.app directly (msteams://);
 # Teams chat, channel, and message links open on gfe.
-!teams.microsoft.com/meet
-!teams.microsoft.com/l/meetup-join
+teams.microsoft.com/meet -> msteams
+teams.microsoft.com/l/meetup-join -> msteams
 
 # VA SharePoint, internal VA portals, monitoring, and M365
 dvagov.sharepoint.com

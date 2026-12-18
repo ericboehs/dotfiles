@@ -31,10 +31,22 @@ class UrlRouterTest < Minitest::Test
     assert_equal "gfe", match("https://teams.microsoft.com/v2/")
   end
 
-  def test_teams_meeting_links_stay_local_for_guest_join
-    assert_equal "local", match("https://teams.microsoft.com/meet/260315734540902?p=sameGwZC7odkKDwrYG")
-    assert_equal "local", match("https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc%40thread.v2/0?context=%7b%7d")
-    assert_equal "local", match("https://teams.microsoft.com/dl/launcher/launcher.html?url=%2F_%23%2Fl%2Fmeetup-join%2F19%3Aabc%40thread.v2%2F0")
+  def test_teams_meeting_links_route_to_msteams_and_rewrite
+    meet = "https://teams.microsoft.com/meet/260315734540902?p=sameGwZC7odkKDwrYG"
+    join = "https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc%40thread.v2/0?context=%7b%7d"
+    launcher = "https://teams.microsoft.com/dl/launcher/launcher.html?url=%2F_%23%2Fl%2Fmeetup-join%2F19%3Aabc%40thread.v2%2F0"
+
+    assert_equal "msteams", match(meet)
+    assert_equal "msteams", match(join)
+    assert_equal "msteams", match(launcher)
+
+    out, err, st = Open3.capture3(BINARY, "--rewrite-msteams", meet)
+    assert st.success?, err
+    assert_equal "msteams://teams.microsoft.com/meet/260315734540902?p=sameGwZC7odkKDwrYG", out.strip
+
+    out, err, st = Open3.capture3(BINARY, "--rewrite-msteams", launcher)
+    assert st.success?, err
+    assert_equal "msteams://teams.microsoft.com/l/meetup-join/19:abc@thread.v2/0", out.strip
   end
 
   def test_keeps_public_va_ghe_and_general_web_local
