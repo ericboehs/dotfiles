@@ -24,6 +24,12 @@ My code lives in `~/Code` and follows the `host/org/repo` structure:
 
 # Tool Preferences
 
+## Shell commands (bash tool)
+- One step per line. Don't chain unrelated steps with `;` or `&&` on one line; put each on its own line (a multi-line command is fine).
+- Break long pipelines and `&&` chains across lines with a trailing `\` or `|`, indenting the continuation.
+- Long inline edits (`sed`, `python -c`, `ruby -e`) go in a heredoc or a script file, not a one-line string.
+- Split unrelated work into separate tool calls (batch independent ones in parallel) instead of one long command.
+
 ## Git
 - Never use `git commit --no-verify` to bypass hooks
 - Prefer conventional commits when appropriate
