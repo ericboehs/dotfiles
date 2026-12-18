@@ -3,7 +3,8 @@
 
 # Opens an HTTP(S) URL on the remote GFE Mac over SSH and brings Screen Sharing
 # to the front on e14. Passes the URL over stdin so query characters (&, %, ;,
-# $, quotes) are never interpreted by the remote shell.
+# $, quotes) are never interpreted by the remote shell, and uses an SSH
+# ControlMaster socket + detached remote `open` so clicks feel instantaneous.
 #
 # Usage:
 #   open-on-gfe <url>
@@ -14,6 +15,7 @@
 #   GFE_OPEN_BROWSER  Optional macOS app name on gfew (e.g. "Microsoft Edge" or "Safari")
 #   GFE_OPEN_TIMEOUT  SSH ConnectTimeout seconds (default: 5)
 
+require "fileutils"
 require "open3"
 require "uri"
 
@@ -50,21 +52,36 @@ host = ENV.fetch("GFE_OPEN_HOST", "gfew")
 browser = ENV["GFE_OPEN_BROWSER"].to_s.strip
 timeout_s = ENV.fetch("GFE_OPEN_TIMEOUT", "5").to_i
 
+# Keep Unix socket path short (macOS SUN_LEN limit is 104 bytes) in a private 0700 dir.
+sock_dir = "/tmp/url-router-#{Process.uid}"
+FileUtils.mkdir_p(sock_dir)
+File.chmod(0o700, sock_dir)
+control_path = File.join(sock_dir, "%h-%p")
+
+# Detach remote `open` with redirected FDs so ssh returns immediately instead of
+# waiting for Safari/Edge to finish loading or closing inherited pipes.
 remote_cmd =
   if browser.empty?
-    'IFS= read -r u && /usr/bin/open -- "$u"'
+    'IFS= read -r u && (/usr/bin/open -- "$u" </dev/null >/dev/null 2>&1 &)'
   else
-    # Pass browser name on line 1, URL on line 2 (zero shell interpolation)
-    'IFS= read -r app && IFS= read -r u && /usr/bin/open -a "$app" -- "$u"'
+    'IFS= read -r app && IFS= read -r u && (/usr/bin/open -a "$app" -- "$u" </dev/null >/dev/null 2>&1 &)'
   end
 
 stdin_payload = browser.empty? ? "#{url}\n" : "#{browser}\n#{url}\n"
+
+# Bring Screen Sharing forward right away when already running so the transition feels instant.
+if focus && system("/usr/bin/pgrep", "-xq", "Screen Sharing")
+  system("/usr/bin/open", "-a", "/System/Applications/Utilities/Screen Sharing.app")
+end
 
 ssh_cmd = [
   "/usr/bin/ssh",
   "-o", "BatchMode=yes",
   "-o", "ConnectTimeout=#{timeout_s}",
   "-o", "ClearAllForwardings=yes",
+  "-o", "ControlMaster=auto",
+  "-o", "ControlPersist=10m",
+  "-o", "ControlPath=#{control_path}",
   host,
   remote_cmd
 ]
@@ -72,8 +89,7 @@ ssh_cmd = [
 _out, err, status = Open3.capture3(*ssh_cmd, stdin_data: stdin_payload)
 
 if status.success?
-  if focus
-    # Activate Screen Sharing if already running; otherwise open it.
+  if focus && !system("/usr/bin/pgrep", "-xq", "Screen Sharing")
     system("/usr/bin/open", "-a", "/System/Applications/Utilities/Screen Sharing.app")
   end
   exit 0
