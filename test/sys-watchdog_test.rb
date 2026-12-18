@@ -214,6 +214,25 @@ class SysWatchdogTest < Minitest::Test
     assert_equal "weirdcmd argwithbell", SysWatchdog.redact_cmd("weird\xE2\x98\x83cmd arg\twith\abell".dup.force_encoding("UTF-8"))
   end
 
+  def test_redact_cmd_scrubs_dash_flag_short_flag_and_header_credential_shapes
+    # Values with no credential-prefix (e.g. no `ghp_`) must still be redacted when the
+    # flag/key/header name itself is credential-shaped.
+    assert_equal "mycmd --token=[REDACTED]", SysWatchdog.redact_cmd("mycmd --token=placeholderA")
+    assert_equal "mycmd --password=[REDACTED]", SysWatchdog.redact_cmd("mycmd --password=placeholderB")
+    assert_equal "mycmd --token [REDACTED]", SysWatchdog.redact_cmd("mycmd --token placeholderC")
+    assert_equal "curl -p [REDACTED] example.com", SysWatchdog.redact_cmd("curl -p placeholderD example.com")
+    assert_equal "curl -u [REDACTED] example.com",
+                 SysWatchdog.redact_cmd("curl -u someuser:placeholderE example.com") # gitleaks:allow (fake credential for the redaction test)
+    assert_equal "curl -H X-Api-Key: [REDACTED]", SysWatchdog.redact_cmd("curl -H X-Api-Key: placeholderF")
+    assert_equal "curl -H Authorization: token [REDACTED]",
+                 SysWatchdog.redact_cmd("curl -H Authorization: token placeholderG")
+    assert_equal "mycmd MY-KEY=[REDACTED]", SysWatchdog.redact_cmd("mycmd MY-KEY=placeholderH")
+
+    # Still not credential-shaped (key has no dash and no credential keyword) --
+    # unaffected by the widened dash/keyword matching above.
+    assert_equal "mycmd --host=foo.com", SysWatchdog.redact_cmd("mycmd --host=foo.com")
+  end
+
   def test_untrusted_cmd_label
     assert_equal "cmd (untrusted): `foo bar`", SysWatchdog.untrusted_cmd("foo bar")
   end
@@ -292,6 +311,85 @@ class SysWatchdogTest < Minitest::Test
     assert_includes @sent[1][:message], "resolved ram:"
     state = JSON.parse(File.read(@state))
     refute state["items"].key?("ram:55")
+  end
+
+  def test_clean_tick_drops_a_stale_non_alerting_streak
+    big = [{ pid: 321, ppid: 10, pgid: 10, rss_gb: 15.0, pcpu: 5.0, etime_s: 300, etime: "05:00", user: "ericboehs", cmd: "badproc", cmd_display: "badproc" }]
+    cols = { processes: -> { big }, swap_gb: -> { 0.0 }, battery: -> { nil }, wals: -> { [] } }
+    empty = { processes: -> { [] }, swap_gb: -> { 0.0 }, battery: -> { nil }, wals: -> { [] } }
+
+    make_runner(now: 1000, collectors: cols).run   # streak 1, not enough to alert (hits_required=2)
+    assert_empty @sent
+    make_runner(now: 1060, collectors: empty).run   # clean tick -- the blip didn't continue
+    assert_empty @sent
+
+    # A brand-new, unrelated single hit much later. If the stale streak=1 entry from the
+    # first tick had survived the clean tick instead of being dropped, this would combine
+    # with it to reach hits_required=2 and alert immediately.
+    make_runner(now: 1900, collectors: cols).run
+    assert_empty @sent
+    state = JSON.parse(File.read(@state))
+    assert_equal 1, state["items"]["ram:321"]["streak"], "stale streak must not survive a clean tick"
+  end
+
+  def test_deliver_popen3_bounds_a_partial_line_with_no_trailing_newline_by_the_deadline
+    # A child that writes a partial reply (no `\n`) and then hangs must not be able to
+    # block past deliver_deadline_s waiting for a newline that never arrives.
+    runner = make_runner(now: 1000, sender: nil, deliver_deadline_s: 0.2)
+    started = Time.now
+    reply_line, _err, status, timed_out =
+      runner.send(:deliver_popen3, ["sh", "-c", "printf 'partial'; sleep 2"], {}, "{}")
+    elapsed = Time.now - started
+
+    assert timed_out
+    assert_nil reply_line
+    refute status&.success?
+    assert_operator elapsed, :<, 1.0
+  end
+
+  def test_capture2_deadline_escalates_to_kill_for_a_child_that_ignores_term
+    started = Time.now
+    out, _err, status, timed_out =
+      SysWatchdog.capture2_deadline(["sh", "-c", "trap '' TERM; sleep 10"], deadline_s: 0.2)
+    elapsed = Time.now - started
+
+    assert timed_out
+    assert_equal "", out
+    refute status&.success?
+    # Bounded by the ~2s TERM->KILL escalation window, not the child's full sleep.
+    assert_operator elapsed, :<, 4.0
+  end
+
+  def test_save_state_tmp_file_refuses_to_follow_a_preexisting_symlink
+    victim = File.join(@tmp, "victim.txt")
+    File.write(victim, "victim-untouched\n")
+    File.chmod(0o644, victim)
+    File.symlink(victim, "#{@state}.tmp.#{Process.pid}")
+
+    runner = make_runner(now: 1000, collectors: { processes: -> { [] }, swap_gb: -> { 0.0 }, battery: -> { nil }, wals: -> { [] } })
+    assert_raises(SystemCallError) { runner.send(:save_state, { "items" => {}, "battery" => {} }) }
+
+    assert_equal "victim-untouched\n", File.read(victim)
+    assert_equal 0o644, File.stat(victim).mode & 0o777
+  end
+
+  def test_log_line_refuses_to_follow_a_symlinked_log_file
+    victim = File.join(@tmp, "victim.log")
+    File.write(victim, "victim-untouched\n")
+    FileUtils.rm_f(@log)
+    File.symlink(victim, @log)
+
+    runner = make_runner(now: 1000, collectors: { processes: -> { [] }, swap_gb: -> { 0.0 }, battery: -> { nil }, wals: -> { [] } })
+    runner.log_line("hello") # log_line rescues internally; must not follow the symlink
+
+    assert_equal "victim-untouched\n", File.read(victim)
+  end
+
+  def test_valid_host_re_rejects_hosts_starting_with_a_dash
+    assert SysWatchdog::VALID_HOST_RE.match?("coop")
+    assert SysWatchdog::VALID_HOST_RE.match?("e14.local")
+    refute SysWatchdog::VALID_HOST_RE.match?("-v")
+    refute SysWatchdog::VALID_HOST_RE.match?("-oProxyCommand=evil")
   end
 
   def test_deliver_rejects_invalid_target_host

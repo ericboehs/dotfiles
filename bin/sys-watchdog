@@ -77,6 +77,26 @@ module SysWatchdog
   CRED_PREFIX_RE = /\A(?:gh[pousr]_|github_pat_|xox[a-z]-|xapp-|sk-|[sr]k_(?:live|test)_|glpat-|AKIA|ASIA|eyJ|AIza)/i
   CRED_PREFIX_ANYWHERE_RE = /(?:gh[pousr]_|github_pat_|xox[a-z]-|xapp-|sk-|[sr]k_(?:live|test)_|glpat-|AKIA|ASIA|eyJ|AIza)[\w.-]*/i
 
+  # Credential-shaped flag/key names, allowing a dash in the name itself (so
+  # `--api-key`/`MY-KEY` match, unlike the plain `KEY=` rule below which is anchored on a
+  # word char so `--host=foo.com` is left alone).
+  CRED_KEYWORD = /(?:token|pass(?:word)?|secret|key|auth|cred)/i.freeze
+  # `--token=V` / `--password=V` / `MY-KEY=V` -- credential-shaped key name, 0-2 leading
+  # dashes, dashes allowed inside the name.
+  CRED_FLAG_EQ_RE = /\A(-{0,2}[\w-]*#{CRED_KEYWORD}[\w-]*)=(.+)\z/.freeze
+  # `--token V` / `--with-token V` / `--api-key V` -- credential-shaped flag with no `=`;
+  # the value in the next token is fully redacted.
+  CRED_FLAG_RE = /\A-{1,2}[\w-]*#{CRED_KEYWORD}[\w-]*\z/.freeze
+  # `-u V` / `-p V` (curl-style short flags for user/password) -- not keyword-shaped, so
+  # listed explicitly.
+  CRED_SHORT_FLAG_RE = /\A-[up]\z/i.freeze
+  # `X-Api-Key: V` / `Token: V` -- header name ending in `:`. `auth` is excluded here so
+  # `Authorization:` itself isn't swallowed; that header is handled by the scheme-word
+  # check below instead (which only consumes the scheme word, not the header name).
+  CRED_HEADER_RE = /\A[\w-]*(?:token|pass(?:word)?|secret|key|cred)[\w-]*:\z/i.freeze
+  # `Authorization: Bearer V` / `Basic V` / `token V` -- auth scheme word; redact what follows.
+  CRED_SCHEME_RE = /\A(?:bearer|basic|token|digest)\z/i.freeze
+
   # Redacts credential-shaped tokens in a process command line before it is used in any
   # alert text, log file, or state file. Strips to printable ASCII first; the result is
   # untrusted process-supplied text and callers should label it as such (see untrusted_cmd).
@@ -89,10 +109,19 @@ module SysWatchdog
         next "[REDACTED]"
       end
 
-      # Any bare `KEY=value` argument (env-style secret passing), anchored like the `^`
-      # in args_look_secret's `^[[:alnum:]_]+=` -- regardless of key name.
-      if (m = tok.match(/\A([[:alnum:]_]+)=(.+)\z/))
-        next "#{m[1]}=[REDACTED]"
+      # Strip a leading quote (e.g. `'FOO=secret`) before matching the KEY= shapes below;
+      # re-attach it to the redacted output.
+      quote = tok[/\A['"]/]
+      bare = quote ? tok[1..] : tok
+
+      if (m = bare.match(CRED_FLAG_EQ_RE))
+        next "#{quote}#{m[1]}=[REDACTED]"
+      end
+
+      # Any other bare `KEY=value` argument (env-style secret passing), anchored like the
+      # `^` in args_look_secret's `^[[:alnum:]_]+=` -- regardless of key name.
+      if (m = bare.match(/\A([[:alnum:]_]+)=(.+)\z/))
+        next "#{quote}#{m[1]}=[REDACTED]"
       end
 
       # URL userinfo: scheme://user:pass@host
@@ -100,8 +129,14 @@ module SysWatchdog
         next tok.sub(%r{://[^/\s]*@}, "://[REDACTED]@")
       end
 
-      # `Authorization: Bearer TOKEN` / `Basic TOKEN` -- redact the token that follows.
-      if tok.sub(/\A['"]/, "").sub(/:\z/, "").match?(/\A(?:bearer|basic)\z/i)
+      # Credential-shaped flag or header name -- fully redact whatever token follows.
+      if bare.match?(CRED_FLAG_RE) || bare.match?(CRED_SHORT_FLAG_RE) || bare.match?(CRED_HEADER_RE)
+        redact_next = true
+        next tok
+      end
+
+      # `Authorization: Bearer TOKEN` / `Basic TOKEN` / `token TOKEN` -- redact what follows.
+      if bare.sub(/:\z/, "").match?(CRED_SCHEME_RE)
         redact_next = true
         next tok
       end
@@ -162,17 +197,51 @@ module SysWatchdog
           pending.delete(io)
         end
       end
-      status = wait_thr.value
+      status = wait_for_exit(wait_thr)
     end
     [out, err, status, timed_out]
   rescue StandardError
     [out, err, status, true]
   end
 
-  def self.kill_quietly(pid)
-    Process.kill(:TERM, pid)
+  def self.kill_quietly(pid, signal: :TERM)
+    Process.kill(signal, pid)
   rescue StandardError
     nil
+  end
+
+  # Waits up to kill_wait_s for a (TERM-signalled) child to exit, escalating to KILL if
+  # it hasn't -- a child that ignores TERM would otherwise pin wait_thr.value forever,
+  # keeping the run (and its deadline logic) from ever completing.
+  def self.wait_for_exit(wait_thr, kill_wait_s: 2)
+    return wait_thr.value if wait_thr.join(kill_wait_s)
+
+    kill_quietly(wait_thr.pid, signal: :KILL)
+    wait_thr.value
+  end
+
+  # Reads a single line from io, buffering partial reads until a `\n` arrives or the
+  # monotonic deadline passes. Unlike IO#gets, this can't block forever on a peer that
+  # writes a partial line (no trailing newline) and then hangs.
+  def self.read_line_deadline(io, deadline)
+    buf = +""
+    loop do
+      remaining = deadline - monotonic_time
+      return nil if remaining <= 0
+
+      ready, = IO.select([io], nil, nil, remaining)
+      return nil unless ready
+
+      begin
+        buf << io.read_nonblock(65_536)
+      rescue IO::WaitReadable
+        next
+      rescue EOFError
+        return buf.empty? ? nil : buf
+      end
+      idx = buf.index("\n")
+      return buf[0..idx] if idx
+    end
   end
 
   DEFAULT_WAL_DIRS = [
@@ -333,7 +402,9 @@ module SysWatchdog
     done
   SH
 
-  VALID_HOST_RE = /\A[\w.-]+\z/.freeze
+  # Anchored on a leading word char so a host starting with `-` (e.g. `-oProxyCommand=...`)
+  # can never match, even though `--` already precedes the host on every ssh call.
+  VALID_HOST_RE = /\A\w[\w.-]*\z/.freeze
 
   def self.fetch_remote_snapshot(remote_host, ssh_timeout: 8, deadline_s: 20)
     return nil unless remote_host.to_s.match?(VALID_HOST_RE)
@@ -713,7 +784,11 @@ module SysWatchdog
     def save_state(state)
       FileUtils.mkdir_p(File.dirname(@config[:state_file]))
       tmp = "#{@config[:state_file]}.tmp.#{Process.pid}"
-      File.write(tmp, JSON.pretty_generate(state) + "\n")
+      # EXCL|NOFOLLOW so a predictable tmp name can't be raced into a symlink or an
+      # existing file; the mode is 0600 from creation, with no window at the umask mode.
+      File.open(tmp, File::WRONLY | File::CREAT | File::EXCL | File::NOFOLLOW, 0o600) do |f|
+        f.write(JSON.pretty_generate(state) + "\n")
+      end
       File.chmod(0o600, tmp)
       File.rename(tmp, @config[:state_file])
     end
@@ -724,7 +799,7 @@ module SysWatchdog
     def log_line(msg)
       FileUtils.mkdir_p(File.dirname(@config[:log_file]))
       truncate_log_if_large(@config[:log_file])
-      File.open(@config[:log_file], File::WRONLY | File::CREAT | File::APPEND, 0o600) do |f|
+      File.open(@config[:log_file], File::WRONLY | File::CREAT | File::APPEND | File::NOFOLLOW, 0o600) do |f|
         f.puts("#{Time.at(@config[:now]).strftime('%Y-%m-%d %H:%M:%S')} #{msg}")
       end
       File.chmod(0o600, @config[:log_file])
@@ -746,7 +821,10 @@ module SysWatchdog
       tail = tail[(nl + 1)..] if nl
 
       tmp = "#{path}.tmp.#{Process.pid}"
-      File.write(tmp, tail.to_s)
+      # EXCL|NOFOLLOW for the same reason as save_state's tmp file: a predictable name
+      # can't be raced into a symlink or an existing file, and the mode is 0600 from
+      # creation rather than the umask mode until a later chmod.
+      File.open(tmp, File::WRONLY | File::CREAT | File::EXCL | File::NOFOLLOW, 0o600) { |f| f.write(tail.to_s) }
       File.chmod(0o600, tmp)
       File.rename(tmp, path)
     rescue StandardError
@@ -800,7 +878,14 @@ module SysWatchdog
       pending_recovery_keys = []
       (items.keys - current.keys).each do |key|
         entry = items[key]
-        next unless entry["alerted"] || entry["pending_recovery"]
+        # An entry that never alerted (and isn't mid-recovery) is just a stale streak from
+        # a blip that didn't continue; drop it so it can't survive to combine with a later,
+        # unrelated hit and pass hits_required on its very first real tick. It also keeps
+        # state.json from growing without bound for keys that embed a PID.
+        unless entry["alerted"] || entry["pending_recovery"]
+          items.delete(key)
+          next
+        end
 
         entry["clean_streak"] = entry["clean_streak"].to_i + 1 unless entry["pending_recovery"]
         next unless entry["pending_recovery"] || entry["clean_streak"] >= 2
@@ -920,9 +1005,7 @@ module SysWatchdog
         stdin.flush
         deadline = SysWatchdog.monotonic_time + @config[:deliver_deadline_s]
 
-        remaining = deadline - SysWatchdog.monotonic_time
-        ready = remaining > 0 ? IO.select([stdout], nil, nil, remaining) : nil
-        reply_line = stdout.gets if ready
+        reply_line = SysWatchdog.read_line_deadline(stdout, deadline)
         stdin.close unless stdin.closed?
 
         remaining = deadline - SysWatchdog.monotonic_time
@@ -938,7 +1021,7 @@ module SysWatchdog
           SysWatchdog.kill_quietly(wait_thr.pid)
         end
 
-        status = wait_thr.value
+        status = SysWatchdog.wait_for_exit(wait_thr)
       end
       [reply_line, err_text, status, timed_out]
     end
