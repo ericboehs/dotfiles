@@ -1,0 +1,90 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Opens an HTTP(S) URL on the remote GFE Mac over SSH and brings Screen Sharing
+# to the front on e14. Passes the URL over stdin so query characters (&, %, ;,
+# $, quotes) are never interpreted by the remote shell.
+#
+# Usage:
+#   open-on-gfe <url>
+#   open-on-gfe --no-focus <url>
+#
+# Env:
+#   GFE_OPEN_HOST     SSH host alias (default: gfew)
+#   GFE_OPEN_BROWSER  Optional macOS app name on gfew (e.g. "Microsoft Edge" or "Safari")
+#   GFE_OPEN_TIMEOUT  SSH ConnectTimeout seconds (default: 5)
+
+require "open3"
+require "uri"
+
+focus = true
+args = ARGV.dup
+while args.first&.start_with?("--")
+  flag = args.shift
+  case flag
+  when "--no-focus" then focus = false
+  when "--" then break
+  else
+    warn "open-on-gfe: unknown flag #{flag}"
+    exit 2
+  end
+end
+
+url = args.first.to_s.strip
+if url.empty?
+  warn "Usage: open-on-gfe [--no-focus] <http(s)-url>"
+  exit 2
+end
+
+begin
+  parsed = URI.parse(url)
+  unless %w[http https].include?(parsed.scheme&.downcase) && !parsed.host.to_s.empty?
+    raise URI::InvalidURIError, "only http/https URLs supported"
+  end
+rescue URI::InvalidURIError => e
+  warn "open-on-gfe: invalid URL: #{e.message}"
+  exit 2
+end
+
+host = ENV.fetch("GFE_OPEN_HOST", "gfew")
+browser = ENV["GFE_OPEN_BROWSER"].to_s.strip
+timeout_s = ENV.fetch("GFE_OPEN_TIMEOUT", "5").to_i
+
+remote_cmd =
+  if browser.empty?
+    'IFS= read -r u && /usr/bin/open -- "$u"'
+  else
+    # Pass browser name on line 1, URL on line 2 (zero shell interpolation)
+    'IFS= read -r app && IFS= read -r u && /usr/bin/open -a "$app" -- "$u"'
+  end
+
+stdin_payload = browser.empty? ? "#{url}\n" : "#{browser}\n#{url}\n"
+
+ssh_cmd = [
+  "/usr/bin/ssh",
+  "-o", "BatchMode=yes",
+  "-o", "ConnectTimeout=#{timeout_s}",
+  "-o", "ClearAllForwardings=yes",
+  host,
+  remote_cmd
+]
+
+_out, err, status = Open3.capture3(*ssh_cmd, stdin_data: stdin_payload)
+
+if status.success?
+  if focus
+    # Activate Screen Sharing if already running; otherwise open it.
+    system("/usr/bin/open", "-a", "/System/Applications/Utilities/Screen Sharing.app")
+  end
+  exit 0
+end
+
+# Fallback on unreachable gfew: copy URL to clipboard and notify Eric so the click isn't lost.
+Open3.capture2("/usr/bin/pbcopy", stdin_data: url) rescue nil
+msg = "Could not reach #{host} — URL copied to clipboard."
+system(
+  "/usr/bin/osascript", "-e",
+  "display notification #{msg.inspect} with title \"URL Router\""
+)
+warn "open-on-gfe: ssh to #{host} failed (#{err.lines.grep_v(/^bind \[/).join.strip})"
+exit 1
