@@ -507,7 +507,7 @@ SH
     source "$here/remote.sh"
     # shellcheck disable=SC2034 # read via remote.sh's "${SSH[@]}" after sourcing, not by name here
     SSH=("$work/stubs/ssh_boom")
-    BOOM_LOG="$BOOM_LOG" RBUILD_PRUNE_DAYS=0 RBUILD_MIN_FREE_GB=0 prune_remote gfew current-00000000
+    BOOM_LOG="$BOOM_LOG" RBUILD_PRUNE_DAYS=0 RBUILD_MIN_FREE_GB=0 RBUILD_MAX_DIRS=0 prune_remote gfew current-00000000
   )
   if [ -d "$base/ancient-99999999" ]; then pass "prune_remote DAYS=0/MIN_FREE_GB=0: dir untouched"; else fail "prune_remote DAYS=0/MIN_FREE_GB=0: dir was deleted"; fi
   if [ ! -s "$BOOM_LOG" ]; then pass "prune_remote DAYS=0/MIN_FREE_GB=0: never called ssh"; else fail "prune_remote DAYS=0/MIN_FREE_GB=0: called ssh anyway"; fi
@@ -576,6 +576,33 @@ SH
   else
     fail "prune_remote symlink safety: symlink or its target was removed"
   fi
+  # --- 8d. RBUILD_MAX_DIRS keeps the newest N by last sync; current and active dirs are spared --
+  rm -rf "$base"; mkdir -p "$base"
+  ago() { date -v-"$1"H +%Y%m%d%H%M 2>/dev/null || date -d "$1 hours ago" +%Y%m%d%H%M; }
+  for spec in current-00000000:10 one-11111111:1 two-22222222:2 three-33333333:3 four-44444444:4 busy-55555555:9; do
+    b=${spec%%:*}; h=${spec#*:}
+    mkdir -p "$base/$b"
+    touch -t "$(ago "$h")" "$base/$b/.rbuild-active"
+    touch -t "$(ago 20)" "$base/$b"
+  done
+  mkdir -p "$base/busy-55555555/rust/target"
+  touch -t "$(ago 20)" "$base/busy-55555555"
+  (
+    source "$here/remote.sh"
+    # shellcheck disable=SC2034 # read via remote.sh's "${SSH[@]}" after sourcing, not by name here
+    SSH=("$work/stubs/ssh")
+    TEST_HOME="$work/home" RBUILD_PRUNE_DAYS=0 RBUILD_MIN_FREE_GB=0 RBUILD_MAX_DIRS=3 \
+      prune_remote gfew current-00000000
+  )
+  # The current dir is synced (its marker touched) first, so it is one of the newest three.
+  if [ -d "$base/one-11111111" ] && [ -d "$base/two-22222222" ]; then
+    pass "prune_remote max dirs: newest by last sync kept"
+  else
+    fail "prune_remote max dirs: a newest dir was deleted"
+  fi
+  if [ ! -d "$base/three-33333333" ] && [ ! -d "$base/four-44444444" ]; then pass "prune_remote max dirs: dirs beyond the cap removed"; else fail "prune_remote max dirs: a dir beyond the cap is still present"; fi
+  if [ -d "$base/current-00000000" ]; then pass "prune_remote max dirs: current dir kept past the cap"; else fail "prune_remote max dirs: current dir deleted"; fi
+  if [ -d "$base/busy-55555555" ]; then pass "prune_remote max dirs: active dir kept past the cap"; else fail "prune_remote max dirs: active dir deleted"; fi
 }
 
 # --- 9. sync_to: a locally deleted/renamed file, and a name-excluded file an earlier sync already

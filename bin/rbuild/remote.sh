@@ -486,20 +486,24 @@ sync_to() {
 # prune_remote HOST CURRENT_NAME: best-effort cleanup of stale remote ~/tmp/rcargo/* build dirs
 # (each worktree accumulates ~8-15 GB of rust/target/). Never deletes CURRENT_NAME or any dir
 # modified (itself, or anything up to 3 levels inside it) within the last 10 minutes (in-flight
-# builds on another slot). Deletes dirs older than RBUILD_PRUNE_DAYS (default 3), and if remote
-# free space is below RBUILD_MIN_FREE_GB (default 100), deletes oldest inactive dirs until free
-# space is at or above that floor.
+# builds on another slot). Deletes dirs older than RBUILD_PRUNE_DAYS (default 3), then the oldest
+# inactive dirs beyond the newest RBUILD_MAX_DIRS (default 12; a burst of short-lived lane
+# worktrees once left 49 dirs, ~216 GB, all younger than the age cutoff), and if remote free
+# space is below RBUILD_MIN_FREE_GB (default 200; 100 sat right at gfew's 90% disk watchdog),
+# deletes oldest inactive dirs until free space is at or above that floor.
 prune_remote() {
-  local host=$1 keep=$2 days=${RBUILD_PRUNE_DAYS:-3} min_gb=${RBUILD_MIN_FREE_GB:-100}
+  local host=$1 keep=$2 days=${RBUILD_PRUNE_DAYS:-3} min_gb=${RBUILD_MIN_FREE_GB:-200} max_dirs=${RBUILD_MAX_DIRS:-12}
   name_ok "$keep" || return 0
   case $days in ''|*[!0-9]*) days=3 ;; esac
-  case $min_gb in ''|*[!0-9]*) min_gb=100 ;; esac
+  case $min_gb in ''|*[!0-9]*) min_gb=200 ;; esac
+  case $max_dirs in ''|*[!0-9]*) max_dirs=12 ;; esac
+  max_dirs=$((10#$max_dirs))
   # Strip leading zeros (10#... forces base-10): "08"/"09" are all-digit, so the case guards above
   # let them through, but bash/dash arithmetic below (`$(( days * 86400 ))`) treats a leading 0 as
   # an octal prefix and 8/9 aren't valid octal digits -- "value too great for base" aborts pruning.
   days=$((10#$days))
   min_gb=$((10#$min_gb))
-  [ "$days" -eq 0 ] && [ "$min_gb" -eq 0 ] && return 0
+  [ "$days" -eq 0 ] && [ "$min_gb" -eq 0 ] && [ "$max_dirs" -eq 0 ] && return 0
   local script body
   # read -r -d '' (not $(cat <<'EOF')) avoids bash 3.2's parser bug on `case ...)` inside $(...).
   IFS= read -r -d '' body <<'EOF' || true
@@ -551,6 +555,26 @@ if [ "$days" -gt 0 ]; then
     [ "$mt" -lt "$cutoff" ] && rm -rf "$d"
   done
 fi
+if [ "$max_dirs" -gt 0 ]; then
+  # Newest first by last sync (the .rbuild-active marker, else the dir); the current and active
+  # dirs count toward the cap but are never deleted.
+  find "$base" -mindepth 1 -maxdepth 1 -type d | while IFS= read -r d; do
+    b=$(basename "$d")
+    entry_ok "$b" || continue
+    [ -L "$d" ] && continue
+    mt=$(mtime_of "$d/.rbuild-active")
+    [ -n "$mt" ] || mt=$(mtime_of "$d")
+    [ -n "$mt" ] || continue
+    printf '%s %s\n' "$mt" "$b"
+  done | sort -rn | tail -n "+$(( max_dirs + 1 ))" | while read -r _mt b; do
+    entry_ok "$b" || continue
+    [ "$b" = "$keep" ] && continue
+    d="$base/$b"
+    [ -L "$d" ] && continue
+    active "$d" && continue
+    rm -rf "$d"
+  done
+fi
 if [ "$min_gb" -gt 0 ]; then
   avail=$(free_gb)
   if [ -n "$avail" ] && [ "$avail" -lt "$min_gb" ]; then
@@ -581,6 +605,7 @@ EOF
   script="keep='$keep'
 days=$days
 min_gb=$min_gb
+max_dirs=$max_dirs
 $body"
   # /bin/sh -c, not "\$SHELL -lc": pruning only needs stat/find/df/rm, all on any default PATH, and
   # a fixed POSIX interpreter sidesteps the remote login shell's own globbing quirks entirely (a
