@@ -139,7 +139,11 @@ final class RouterAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        scheduleShutdown(delay: 0.5)
+        // Wait up to 2.5s on cold launch in case macOS delivers the GetURL AppleEvent
+        // slightly after launch finishes; once a URL arrives, application(_:open:) takes over.
+        if !receivedURLs {
+            scheduleShutdown(delay: 2.5)
+        }
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
