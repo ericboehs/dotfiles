@@ -25,7 +25,16 @@ class UrlRouterTest < Minitest::Test
     assert_equal "gfe", match("https://vicbdc.prod.va.gov/admin")
     assert_equal "gfe", match("https://hrt424.dynatrace-managed.com/e/abc#problems")
     assert_equal "gfe", match("https://outlook.office365.com/owa/?ItemID=abc")
-    assert_equal "gfe", match("https://teams.microsoft.com/meet/260315734540902")
+    assert_equal "gfe", match("https://teams.microsoft.com/l/message/19:abc@thread.v2/1797602814889")
+    assert_equal "gfe", match("https://teams.microsoft.com/l/chat/19:abc@unq.gbl.spaces")
+    assert_equal "gfe", match("https://teams.microsoft.com/l/channel/19:abc@thread.tacv2/General")
+    assert_equal "gfe", match("https://teams.microsoft.com/v2/")
+  end
+
+  def test_teams_meeting_links_stay_local_for_guest_join
+    assert_equal "local", match("https://teams.microsoft.com/meet/260315734540902?p=sameGwZC7odkKDwrYG")
+    assert_equal "local", match("https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc%40thread.v2/0?context=%7b%7d")
+    assert_equal "local", match("https://teams.microsoft.com/dl/launcher/launcher.html?url=%2F_%23%2Fl%2Fmeetup-join%2F19%3Aabc%40thread.v2%2F0")
   end
 
   def test_keeps_public_va_ghe_and_general_web_local

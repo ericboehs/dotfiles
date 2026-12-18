@@ -4,15 +4,26 @@ import Foundation
 struct HostRule {
     let negate: Bool
     let wildcard: Bool
-    let pattern: String
+    let hostPattern: String
+    let pathPrefix: String?
 
-    func matches(host: String) -> Bool {
+    func matches(url: URL, host: String) -> Bool {
         let h = host.lowercased()
-        if wildcard {
-            // "*.va.gov" matches "foo.va.gov" and "a.b.va.gov", not bare "va.gov"
-            return h.hasSuffix("." + pattern)
+        let hostMatch = wildcard ? h.hasSuffix("." + hostPattern) : (h == hostPattern)
+        guard hostMatch else { return false }
+
+        guard let prefix = pathPrefix else { return true }
+        let path = url.path.lowercased()
+        if path == prefix || path.hasPrefix(prefix + "/") {
+            return true
         }
-        return h == pattern
+        // Teams /dl/launcher wraps deep links in ?url=%2F_%23%2Fl%2Fmeetup-join%2F...
+        if path.hasPrefix("/dl/launcher"),
+           let q = url.query?.removingPercentEncoding?.lowercased(),
+           q.contains(prefix + "/") || q.hasSuffix(prefix) {
+            return true
+        }
+        return false
     }
 }
 
@@ -40,13 +51,25 @@ func loadRules(from path: String) -> [HostRule] {
         }
         if line.isEmpty { continue }
 
-        if line.hasPrefix("*.") {
-            let suffix = String(line.dropFirst(2))
-            if !suffix.isEmpty {
-                rules.append(HostRule(negate: negate, wildcard: true, pattern: suffix))
-            }
+        let hostPart: String
+        let pathPrefix: String?
+        if let slashIdx = line.firstIndex(of: "/") {
+            hostPart = String(line[..<slashIdx])
+            var p = String(line[slashIdx...])
+            while p.count > 1 && p.hasSuffix("/") { p.removeLast() }
+            pathPrefix = p
         } else {
-            rules.append(HostRule(negate: negate, wildcard: false, pattern: line))
+            hostPart = line
+            pathPrefix = nil
+        }
+
+        if hostPart.hasPrefix("*.") {
+            let suffix = String(hostPart.dropFirst(2))
+            if !suffix.isEmpty {
+                rules.append(HostRule(negate: negate, wildcard: true, hostPattern: suffix, pathPrefix: pathPrefix))
+            }
+        } else if !hostPart.isEmpty {
+            rules.append(HostRule(negate: negate, wildcard: false, hostPattern: hostPart, pathPrefix: pathPrefix))
         }
     }
     return rules
@@ -58,7 +81,7 @@ func route(url: URL, rules: [HostRule]) -> RouteTarget {
         return .local
     }
     for rule in rules {
-        if rule.matches(host: host) {
+        if rule.matches(url: url, host: host) {
             return rule.negate ? .local : .gfe
         }
     }
