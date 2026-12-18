@@ -11,7 +11,7 @@
     <array>
         <string>/bin/sh</string>
         <string>-c</string>
-        <string>export PATH="$HOME/.local/share/mise/shims:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"; mkdir -p "$HOME/.local/state/sys-watchdog"; /usr/bin/nice -n 10 "$HOME/bin/sys-watchdog" &gt;&gt; "$HOME/.local/state/sys-watchdog/launchd.log" 2&gt;&amp;1; [ "$(hostname -s)" = "e14" ] &amp;&amp; /usr/bin/nice -n 10 "$HOME/bin/sys-watchdog" --remote coop &gt;&gt; "$HOME/.local/state/sys-watchdog/launchd.log" 2&gt;&amp;1; exit 0</string>
+        <string>export PATH="$HOME/.local/share/mise/shims:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"; mkdir -p "$HOME/.local/state/sys-watchdog"; /usr/bin/nice -n 10 "$HOME/bin/sys-watchdog" &gt;&gt; "$HOME/.local/state/sys-watchdog/launchd.log" 2&gt;&amp;1; h="$(cat "$HOME/Code/github.com/ericboehs/dotfiles/.pi-agent/host" 2&gt;/dev/null || hostname -s)"; h="$(printf '%s' "$h" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9-')"; [ "$h" = "e14" ] &amp;&amp; /usr/bin/nice -n 10 "$HOME/bin/sys-watchdog" --remote coop &gt;&gt; "$HOME/.local/state/sys-watchdog/launchd.log" 2&gt;&amp;1; exit 0</string>
     </array>
 
     <key>StartInterval</key>

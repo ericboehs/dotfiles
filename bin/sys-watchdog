@@ -27,6 +27,7 @@ require "json"
 require "open3"
 require "optparse"
 require "socket"
+require "timeout"
 
 module SysWatchdog
   DEFAULT_ALLOWLIST = %w[
@@ -65,6 +66,114 @@ module SysWatchdog
   ORPHAN_SHELL_RE = %r{(?:\A|/)(?:sh|bash|zsh|dash|ruby|node|python3?)(?:\s|\z)}i
   # On macOS, launchd spawns GUI apps and Apple system daemons with ppid=1; they are not orphans.
   MACOS_LAUNCHD_OWNED_RE = %r{(?:\A|/)(?:(?:System/|Users/[^/]+/)?Applications/[^/]+\.app/Contents/|System/Library/|usr/libexec/)}
+  # On Linux (coop), a user's `systemd --user` acts as a subreaper (PR_SET_CHILD_SUBREAPER),
+  # so orphaned children get reparented to it instead of ppid=1. The ppid==1 orphan check
+  # below is therefore a no-op for orphans on coop; there is no generic way from `ps` alone
+  # to tell "reparented to the user's systemd" apart from "a normal --user service", so this
+  # is a documented limitation rather than something detected and alerted on.
+
+  # Credential-shaped substrings in a command line (ported from args_look_secret in
+  # bin/rbuild/nextest.sh). Used to redact before anything reaches alerts/logs/state.
+  CRED_PREFIX_RE = /\A(?:gh[pousr]_|github_pat_|xox[a-z]-|xapp-|sk-|[sr]k_(?:live|test)_|glpat-|AKIA|ASIA|eyJ|AIza)/i
+  CRED_PREFIX_ANYWHERE_RE = /(?:gh[pousr]_|github_pat_|xox[a-z]-|xapp-|sk-|[sr]k_(?:live|test)_|glpat-|AKIA|ASIA|eyJ|AIza)[\w.-]*/i
+
+  # Redacts credential-shaped tokens in a process command line before it is used in any
+  # alert text, log file, or state file. Strips to printable ASCII first; the result is
+  # untrusted process-supplied text and callers should label it as such (see untrusted_cmd).
+  def self.redact_cmd(cmd)
+    ascii = cmd.to_s.gsub(/[^\x20-\x7e]/, "")
+    redact_next = false
+    tokens = ascii.split(" ").map do |tok|
+      if redact_next
+        redact_next = false
+        next "[REDACTED]"
+      end
+
+      # Any bare `KEY=value` argument (env-style secret passing), anchored like the `^`
+      # in args_look_secret's `^[[:alnum:]_]+=` -- regardless of key name.
+      if (m = tok.match(/\A([[:alnum:]_]+)=(.+)\z/))
+        next "#{m[1]}=[REDACTED]"
+      end
+
+      # URL userinfo: scheme://user:pass@host
+      if tok.match?(%r{://[^/\s]*@})
+        next tok.sub(%r{://[^/\s]*@}, "://[REDACTED]@")
+      end
+
+      # `Authorization: Bearer TOKEN` / `Basic TOKEN` -- redact the token that follows.
+      if tok.sub(/\A['"]/, "").sub(/:\z/, "").match?(/\A(?:bearer|basic)\z/i)
+        redact_next = true
+        next tok
+      end
+
+      next "[REDACTED]" if tok.match?(CRED_PREFIX_RE)
+
+      tok.gsub(CRED_PREFIX_ANYWHERE_RE) { "[REDACTED]" }
+    end
+    tokens.join(" ")
+  end
+
+  def self.untrusted_cmd(display_cmd)
+    "cmd (untrusted): `#{display_cmd}`"
+  end
+
+  # Normalises a hostname/argument into the same shape used for state filenames and
+  # `for_remote`'s host, so `--status --remote HOST` reads the state file that a live
+  # poll actually wrote.
+  def self.normalize_host(str)
+    str.to_s.downcase.gsub(/[^a-z0-9-]/, "")
+  end
+
+  def self.monotonic_time
+    Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  end
+
+  # Runs cmd via Open3.popen3 and reads stdout/stderr until EOF or deadline_s elapses
+  # (monotonic clock), TERM-killing the child if the deadline is hit. Returns
+  # [stdout, stderr, status, timed_out].
+  def self.capture2_deadline(cmd, deadline_s: 20)
+    out = +""
+    err = +""
+    status = nil
+    timed_out = false
+    Open3.popen3(*cmd) do |stdin, stdout, stderr, wait_thr|
+      stdin.close
+      deadline = monotonic_time + deadline_s
+      pending = [stdout, stderr]
+      until pending.empty?
+        remaining = deadline - monotonic_time
+        if remaining <= 0
+          timed_out = true
+          kill_quietly(wait_thr.pid)
+          break
+        end
+        ready, = IO.select(pending, nil, nil, remaining)
+        unless ready
+          timed_out = true
+          kill_quietly(wait_thr.pid)
+          break
+        end
+        ready.each do |io|
+          chunk = io.read_nonblock(65_536)
+          (io.equal?(stdout) ? out : err) << chunk
+        rescue IO::WaitReadable
+          next
+        rescue EOFError
+          pending.delete(io)
+        end
+      end
+      status = wait_thr.value
+    end
+    [out, err, status, timed_out]
+  rescue StandardError
+    [out, err, status, true]
+  end
+
+  def self.kill_quietly(pid)
+    Process.kill(:TERM, pid)
+  rescue StandardError
+    nil
+  end
 
   DEFAULT_WAL_DIRS = [
     ".cache/qmd",
@@ -115,6 +224,7 @@ module SysWatchdog
       pid, ppid, pgid, rss_kb, pcpu, etime, proc_user, cmd = parts
       next if user && proc_user != user
 
+      cmd_raw = cmd.to_s.gsub(/[\r\n\t]+/, " ").slice(0, 180)
       {
         pid: pid.to_i,
         ppid: ppid.to_i,
@@ -124,7 +234,11 @@ module SysWatchdog
         etime_s: parse_etime(etime),
         etime: etime,
         user: proc_user,
-        cmd: cmd.to_s.gsub(/[\r\n\t]+/, " ").slice(0, 180)
+        cmd: cmd_raw,
+        # Untrusted, redacted rendering for anything that leaves the process (alerts,
+        # watchdog.log, state.json). `cmd` above (raw) is only used for internal matching
+        # (allowlist basename, orphan-shell shape) and never written out.
+        cmd_display: SysWatchdog.redact_cmd(cmd_raw)
       }
     end
   end
@@ -219,12 +333,18 @@ module SysWatchdog
     done
   SH
 
-  def self.fetch_remote_snapshot(remote_host, ssh_timeout: 8)
-    out, st = Open3.capture2(
+  VALID_HOST_RE = /\A[\w.-]+\z/.freeze
+
+  def self.fetch_remote_snapshot(remote_host, ssh_timeout: 8, deadline_s: 20)
+    return nil unless remote_host.to_s.match?(VALID_HOST_RE)
+
+    cmd = [
       "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=#{ssh_timeout}",
-      "-o", "ClearAllForwardings=yes", remote_host, REMOTE_PROBE_CMD
-    )
-    return nil unless st.success? && out.include?("===SW:PS===")
+      "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
+      "-o", "ClearAllForwardings=yes", "--", remote_host, REMOTE_PROBE_CMD
+    ]
+    out, _err, status, timed_out = capture2_deadline(cmd, deadline_s: deadline_s)
+    return nil if timed_out || !status&.success? || !out.include?("===SW:PS===")
 
     parse_remote_snapshot(out)
   rescue StandardError
@@ -289,6 +409,7 @@ module SysWatchdog
         wal_dirs: config[:wal_dirs] || wal_dirs_from_env(home),
         hits_required: (config[:hits_required] || ENV["SYS_WATCHDOG_HITS"] || 2).to_i,
         cooldown_s: (config[:cooldown_s] || ENV["SYS_WATCHDOG_COOLDOWN_S"] || 3600).to_i,
+        deliver_deadline_s: (config[:deliver_deadline_s] || ENV["SYS_WATCHDOG_DELIVER_DEADLINE_S"] || 20).to_f,
         ac_drop_pct: (config[:ac_drop_pct] || 3).to_i,
         ac_low_pct: (config[:ac_low_pct] || 20).to_i,
         allowlist: build_allowlist(home, config[:allowlist]),
@@ -300,7 +421,7 @@ module SysWatchdog
     end
 
     def self.for_remote(remote_host, snapshot, overrides = {})
-      norm_host = remote_host.to_s.downcase.gsub(/[^a-z0-9-]/, "")
+      norm_host = SysWatchdog.normalize_host(remote_host)
       new({
         host: norm_host,
         remote: remote_host,
@@ -364,8 +485,12 @@ module SysWatchdog
     end
 
     def allowlisted?(cmd)
-      down = cmd.downcase
-      @config[:allowlist].any? { |pat| down.include?(pat.downcase) }
+      # Match the basename of argv[0] only, not a substring of the whole command line --
+      # a substring match on the full args lets any path component (e.g. a file merely
+      # named "music" or "docker") skip monitoring for an unrelated command.
+      argv0 = cmd.to_s.split(" ", 2).first.to_s
+      base = File.basename(argv0).downcase
+      @config[:allowlist].any? { |pat| base.include?(pat.downcase) }
     end
 
     def collect_processes
@@ -439,7 +564,7 @@ module SysWatchdog
           summary: format(
             "PID %d (ppid %d, pgid %d) using %.1f GB RAM, %.0f%% CPU for %s: %s (stop: kill -TERM -- -%d)",
             p[:pid], p[:ppid], p[:pgid], p[:rss_gb], p[:pcpu],
-            SysWatchdog.format_duration(p[:etime_s]), p[:cmd], p[:pgid]
+            SysWatchdog.format_duration(p[:etime_s]), SysWatchdog.untrusted_cmd(p[:cmd_display]), p[:pgid]
           )
         }
       end
@@ -453,14 +578,14 @@ module SysWatchdog
       if orphan_shells.length >= @config[:orphan_cluster_min]
         total_cpu = orphan_shells.sum { |p| p[:pcpu] }.round(0)
         pids = orphan_shells.map { |p| p[:pid] }.first(8).join(",")
-        sample_cmd = orphan_shells.first[:cmd]
+        sample_cmd = orphan_shells.first[:cmd_display]
         anomalies["orphan_cluster"] = {
           kind: "orphan_cluster",
           severity: "now",
           value: orphan_shells.length.to_f,
           summary: format(
             "%d orphaned busy processes (ppid=1, total %d%% CPU, pids: %s): %s",
-            orphan_shells.length, total_cpu, pids, sample_cmd
+            orphan_shells.length, total_cpu, pids, SysWatchdog.untrusted_cmd(sample_cmd)
           )
         }
       else
@@ -474,7 +599,7 @@ module SysWatchdog
             summary: format(
               "orphaned PID %d (ppid=1, pgid %d) at %.0f%% CPU, %.1f GB RAM for %s: %s",
               p[:pid], p[:pgid], p[:pcpu], p[:rss_gb],
-              SysWatchdog.format_duration(p[:etime_s]), p[:cmd]
+              SysWatchdog.format_duration(p[:etime_s]), SysWatchdog.untrusted_cmd(p[:cmd_display])
             )
           }
         end
@@ -493,7 +618,7 @@ module SysWatchdog
           summary: format(
             "PID %d (ppid %d, pgid %d) sustained %.0f%% CPU, %.1f GB RAM for %s: %s",
             p[:pid], p[:ppid], p[:pgid], p[:pcpu], p[:rss_gb],
-            SysWatchdog.format_duration(p[:etime_s]), p[:cmd]
+            SysWatchdog.format_duration(p[:etime_s]), SysWatchdog.untrusted_cmd(p[:cmd_display])
           )
         }
       end
@@ -589,14 +714,41 @@ module SysWatchdog
       FileUtils.mkdir_p(File.dirname(@config[:state_file]))
       tmp = "#{@config[:state_file]}.tmp.#{Process.pid}"
       File.write(tmp, JSON.pretty_generate(state) + "\n")
+      File.chmod(0o600, tmp)
       File.rename(tmp, @config[:state_file])
     end
 
+    LOG_MAX_BYTES = 5 * 1024 * 1024
+    LOG_KEEP_BYTES = 1 * 1024 * 1024
+
     def log_line(msg)
       FileUtils.mkdir_p(File.dirname(@config[:log_file]))
-      File.open(@config[:log_file], "a") do |f|
+      truncate_log_if_large(@config[:log_file])
+      File.open(@config[:log_file], File::WRONLY | File::CREAT | File::APPEND, 0o600) do |f|
         f.puts("#{Time.at(@config[:now]).strftime('%Y-%m-%d %H:%M:%S')} #{msg}")
       end
+      File.chmod(0o600, @config[:log_file])
+    rescue StandardError
+      nil
+    end
+
+    # Caps a log file: once it exceeds LOG_MAX_BYTES, keep only the last LOG_KEEP_BYTES
+    # (rounded to a line boundary) so an unrotated log can't grow without bound.
+    def truncate_log_if_large(path, max_bytes: LOG_MAX_BYTES, keep_bytes: LOG_KEEP_BYTES)
+      return unless File.file?(path)
+      return if File.size(path) <= max_bytes
+
+      tail = File.open(path, "rb") do |f|
+        f.seek(-keep_bytes, IO::SEEK_END)
+        f.read
+      end
+      nl = tail.index("\n")
+      tail = tail[(nl + 1)..] if nl
+
+      tmp = "#{path}.tmp.#{Process.pid}"
+      File.write(tmp, tail.to_s)
+      File.chmod(0o600, tmp)
+      File.rename(tmp, path)
     rescue StandardError
       nil
     end
@@ -616,6 +768,9 @@ module SysWatchdog
         entry["kind"] = info[:kind]
         entry["summary"] = info[:summary]
         entry["value"] = info[:value]
+        # Still firing: cancel any in-progress recovery and reset the clean-tick counter.
+        entry["clean_streak"] = 0
+        entry["pending_recovery"] = false
 
         needed = info[:immediate] ? 1 : @config[:hits_required]
         should_alert =
@@ -637,12 +792,22 @@ module SysWatchdog
         items[key] = entry
       end
 
-      # Detect recoveries for keys no longer firing
+      # Detect recoveries for keys no longer firing. Require 2 consecutive clean ticks
+      # before resolving (a value hovering right at a threshold would otherwise flap
+      # between resolved/alert messages and lose its cooldown). Keep the entry (don't
+      # delete it) until delivery of the recovery notice actually succeeds, so a failed
+      # send is retried on the next tick instead of being lost silently.
+      pending_recovery_keys = []
       (items.keys - current.keys).each do |key|
-        entry = items.delete(key)
-        next unless entry["alerted"]
+        entry = items[key]
+        next unless entry["alerted"] || entry["pending_recovery"]
 
+        entry["clean_streak"] = entry["clean_streak"].to_i + 1 unless entry["pending_recovery"]
+        next unless entry["pending_recovery"] || entry["clean_streak"] >= 2
+
+        entry["pending_recovery"] = true
         recoveries << { key: key, kind: entry["kind"], summary: entry["summary"] }
+        pending_recovery_keys << key
       end
 
       new_state = { "items" => items, "battery" => eval_res[:batt_state], "updated_at" => @config[:now] }
@@ -651,9 +816,11 @@ module SysWatchdog
       if message && !dry_run
         sent = deliver(message)
         if sent
+          pending_recovery_keys.each { |key| items.delete(key) }
           log_line("SENT to #{@config[:target_session]}: #{message.tr("\n", ' | ')}")
         else
-          # Roll back alerted flag so next tick retries delivery
+          # Roll back alerted flag so next tick retries delivery; recovery entries stay
+          # pending (not deleted above) so they're retried too.
           alerts.each { |a| items[a[:key]]["alerted"] = false if items[a[:key]] }
           log_line("DELIVERY FAILED (will retry): #{message.tr("\n", ' | ')}")
         end
@@ -704,27 +871,26 @@ module SysWatchdog
             { "PATH" => "#{@config[:home]}/.local/share/mise/shims:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" }
           ]
         else
+          host = @config[:target_host].to_s
+          unless host.match?(SysWatchdog::VALID_HOST_RE)
+            log_line("deliver aborted: invalid target host")
+            return false
+          end
+
           remote_cmd = "PATH=#{path_env} #{@config[:remote_relay_path]} send"
           [
             ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
-             "-o", "ClearAllForwardings=yes", @config[:target_host], remote_cmd],
+             "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
+             "-o", "ClearAllForwardings=yes", "--", host, remote_cmd],
             {}
           ]
         end
 
-      # pi-agent-link-relay treats stdin EOF before reply as client cancellation,
-      # so keep stdin open until the JSON reply line arrives on stdout.
-      reply_line = nil
-      err_text = +""
-      status = nil
-      Open3.popen3(env, *cmd) do |stdin, stdout, stderr, wait_thr|
-        stdin.write("#{json}\n")
-        stdin.flush
-        ready = IO.select([stdout], nil, nil, 15)
-        reply_line = stdout.gets if ready
-        stdin.close unless stdin.closed?
-        err_text << stderr.read.to_s
-        status = wait_thr.value
+      reply_line, err_text, status, timed_out = deliver_popen3(cmd, env, json)
+
+      if timed_out
+        log_line("deliver timed out after #{@config[:deliver_deadline_s]}s (exit=#{status&.exitstatus})")
+        return false
       end
 
       unless status&.success? && reply_line
@@ -737,6 +903,44 @@ module SysWatchdog
     rescue StandardError => e
       log_line("deliver error: #{e.class}: #{e.message}")
       false
+    end
+
+    # pi-agent-link-relay treats stdin EOF before reply as client cancellation, so stdin
+    # stays open until the JSON reply line arrives on stdout (or the deadline is hit).
+    # A monotonic deadline bounds the whole exchange and TERM-kills the child if it's
+    # blown, so a hung ssh/relay process can't stall every future tick (launchd won't
+    # start a new run while one is still in flight).
+    def deliver_popen3(cmd, env, json)
+      reply_line = nil
+      err_text = +""
+      status = nil
+      timed_out = false
+      Open3.popen3(env, *cmd) do |stdin, stdout, stderr, wait_thr|
+        stdin.write("#{json}\n")
+        stdin.flush
+        deadline = SysWatchdog.monotonic_time + @config[:deliver_deadline_s]
+
+        remaining = deadline - SysWatchdog.monotonic_time
+        ready = remaining > 0 ? IO.select([stdout], nil, nil, remaining) : nil
+        reply_line = stdout.gets if ready
+        stdin.close unless stdin.closed?
+
+        remaining = deadline - SysWatchdog.monotonic_time
+        if reply_line && remaining > 0
+          begin
+            Timeout.timeout(remaining) { err_text << stderr.read.to_s }
+          rescue Timeout::Error
+            timed_out = true
+            SysWatchdog.kill_quietly(wait_thr.pid)
+          end
+        else
+          timed_out = true unless reply_line
+          SysWatchdog.kill_quietly(wait_thr.pid)
+        end
+
+        status = wait_thr.value
+      end
+      [reply_line, err_text, status, timed_out]
     end
   end
 end
@@ -752,7 +956,14 @@ if $PROGRAM_NAME == __FILE__
   end.parse!
 
   if opts[:status]
-    runner = opts[:remote] ? SysWatchdog::Runner.new(host: opts[:remote], remote: opts[:remote]) : SysWatchdog::Runner.new
+    runner =
+      if opts[:remote]
+        # Normalise like `for_remote` so `--status --remote HOST` reads the same
+        # state-<host>.json file a live poll of that host writes.
+        SysWatchdog::Runner.new(host: SysWatchdog.normalize_host(opts[:remote]), remote: opts[:remote])
+      else
+        SysWatchdog::Runner.new
+      end
     puts JSON.pretty_generate(runner.load_state)
     exit 0
   end

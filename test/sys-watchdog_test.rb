@@ -83,8 +83,13 @@ class SysWatchdogTest < Minitest::Test
     assert_equal 2, @sent.length
     assert_includes @sent[1][:message], "escalated/repeat"
 
-    # Tick 5: PID exits -> recovery notice
+    # Tick 5: PID exits -> one clean tick isn't enough (2 required to resolve, so flapping
+    # near the threshold doesn't alternate resolved/alert and reset the cooldown)
     make_runner(now: 1240, collectors: { processes: -> { [] }, swap_gb: -> { 0.0 }, battery: -> { nil }, wals: -> { [] } }).run
+    assert_equal 2, @sent.length
+
+    # Tick 6: second consecutive clean tick -> recovery notice
+    make_runner(now: 1300, collectors: { processes: -> { [] }, swap_gb: -> { 0.0 }, battery: -> { nil }, wals: -> { [] } }).run
     assert_equal 3, @sent.length
     assert_includes @sent[2][:message], "resolved ram:"
   end
@@ -190,5 +195,145 @@ class SysWatchdogTest < Minitest::Test
     assert_includes @sent[0][:message], "today swap:"
     assert_includes @sent[0][:message], "now disk:"
     assert_includes @sent[0][:message], "today wal:"
+  end
+
+  def test_redact_cmd_scrubs_credential_shapes_and_strips_to_ascii
+    assert_equal "curl -H Authorization: Bearer [REDACTED]",
+                 SysWatchdog.redact_cmd("curl -H Authorization: Bearer abc123XYZ")
+    assert_equal "somecmd FOO=[REDACTED] arg", SysWatchdog.redact_cmd("somecmd FOO=secret arg")
+    assert_equal "curl https://[REDACTED]@example.com/x",
+                 SysWatchdog.redact_cmd("curl https://user:hunter2@example.com/x")
+    assert_equal "gh auth login --with-token [REDACTED]",
+                 SysWatchdog.redact_cmd("gh auth login --with-token ghp_FAKE")
+
+    # Flags shaped like `--host=foo.com` are not env-assignment-shaped (anchored on a
+    # leading word char, not `-`), so they're left alone.
+    assert_equal "mycmd --host=foo.com", SysWatchdog.redact_cmd("mycmd --host=foo.com")
+
+    # Non-printable / non-ASCII bytes are stripped.
+    assert_equal "weirdcmd argwithbell", SysWatchdog.redact_cmd("weird\xE2\x98\x83cmd arg\twith\abell".dup.force_encoding("UTF-8"))
+  end
+
+  def test_untrusted_cmd_label
+    assert_equal "cmd (untrusted): `foo bar`", SysWatchdog.untrusted_cmd("foo bar")
+  end
+
+  def test_ram_alert_summary_redacts_and_labels_cmd_as_untrusted
+    secret_proc = {
+      pid: 777, ppid: 1, pgid: 777, rss_gb: 12.0, pcpu: 5.0, etime_s: 300, etime: "05:00",
+      user: "ericboehs", cmd: "curl -H Authorization: Bearer abc123XYZ",
+      cmd_display: SysWatchdog.redact_cmd("curl -H Authorization: Bearer abc123XYZ")
+    }
+    cols = { processes: -> { [secret_proc] }, swap_gb: -> { 0.0 }, battery: -> { nil }, wals: -> { [] } }
+    r = make_runner(now: 1000, collectors: cols)
+    res = r.run
+    summary = res[:anomalies]["ram:777"][:summary]
+    assert_includes summary, "cmd (untrusted): `curl -H Authorization: Bearer [REDACTED]`"
+    refute_includes summary, "abc123XYZ"
+  end
+
+  def test_allowlist_matches_argv0_basename_only
+    # A command that merely mentions an allowlisted word in a path argument (not argv[0])
+    # must NOT be allowlisted -- only argv[0]'s basename counts.
+    not_allowlisted = { pid: 1, ppid: 10, pgid: 1, rss_gb: 20.0, pcpu: 5.0, etime_s: 300, etime: "05:00", user: "ericboehs", cmd: "rsync -a /Users/ericboehs/Music /backup", cmd_display: "rsync -a /Users/ericboehs/Music /backup" }
+    # argv[0]'s basename matches an allowlist entry.
+    allowlisted = { pid: 2, ppid: 10, pgid: 2, rss_gb: 20.0, pcpu: 5.0, etime_s: 300, etime: "05:00", user: "ericboehs", cmd: "/Applications/Music.app/Contents/MacOS/Music --flag", cmd_display: "/Applications/Music.app/Contents/MacOS/Music --flag" }
+
+    cols = { processes: -> { [not_allowlisted, allowlisted] }, swap_gb: -> { 0.0 }, battery: -> { nil }, wals: -> { [] } }
+    r1 = make_runner(now: 1000, collectors: cols).run
+    assert_equal ["ram:1"], r1[:anomalies].keys
+  end
+
+  def test_state_and_log_files_are_written_0600
+    runner = make_runner(now: 1000, collectors: { processes: -> { [] }, swap_gb: -> { 0.5 }, battery: -> { nil }, wals: -> { [] } })
+    runner.run
+    runner.log_line("touch") # force the log file into existence even on a healthy tick
+
+    assert_equal 0o600, File.stat(@state).mode & 0o777
+    assert_equal 0o600, File.stat(@log).mode & 0o777
+  end
+
+  def test_log_line_caps_large_log_files
+    FileUtils.mkdir_p(File.dirname(@log))
+    File.write(@log, ("x" * 1024 + "\n") * 6_000) # ~6 MB
+    assert_operator File.size(@log), :>, 5 * 1024 * 1024
+
+    runner = make_runner(now: 1000, collectors: { processes: -> { [] }, swap_gb: -> { 0.0 }, battery: -> { nil }, wals: -> { [] } })
+    runner.log_line("hello")
+
+    assert_operator File.size(@log), :<, 2 * 1024 * 1024
+    assert_includes File.read(@log), "hello"
+  end
+
+  def test_recovery_requires_two_clean_ticks_and_survives_failed_delivery
+    big = [{ pid: 55, ppid: 10, pgid: 10, rss_gb: 15.0, pcpu: 10.0, etime_s: 200, etime: "03:20", user: "ericboehs", cmd: "badproc", cmd_display: "badproc" }]
+    cols = { processes: -> { big }, swap_gb: -> { 0.0 }, battery: -> { nil }, wals: -> { [] } }
+    empty = { processes: -> { [] }, swap_gb: -> { 0.0 }, battery: -> { nil }, wals: -> { [] } }
+
+    make_runner(now: 1000, collectors: cols).run # streak 1, no alert
+    make_runner(now: 1060, collectors: cols).run # streak 2, alerts
+    assert_equal 1, @sent.length
+
+    # Tick 3: first clean tick -- not enough to resolve yet, no message sent at all
+    make_runner(now: 1120, collectors: empty).run
+    assert_equal 1, @sent.length
+
+    # Tick 4: second clean tick -- recovery is due, but delivery fails -> entry stays
+    # pending (not dropped), so the next tick retries it instead of losing it silently.
+    failing = ->(_) { false }
+    make_runner(now: 1180, sender: failing, collectors: empty).run
+    assert_equal 1, @sent.length
+    state = JSON.parse(File.read(@state))
+    assert state["items"]["ram:55"], "recovery entry must survive a failed delivery, not be dropped"
+
+    # Tick 5: delivery finally succeeds -> recovery sent and entry is removed
+    make_runner(now: 1240, collectors: empty).run
+    assert_equal 2, @sent.length
+    assert_includes @sent[1][:message], "resolved ram:"
+    state = JSON.parse(File.read(@state))
+    refute state["items"].key?("ram:55")
+  end
+
+  def test_deliver_rejects_invalid_target_host
+    runner = make_runner(now: 1000, target_host: "-oProxyCommand=evil", local_delivery: false, sender: nil)
+    refute runner.send(:deliver, "hello")
+    assert_includes File.read(@log), "invalid target host"
+  end
+
+  def test_fetch_remote_snapshot_rejects_invalid_host
+    assert_nil SysWatchdog.fetch_remote_snapshot("-oProxyCommand=evil")
+    assert_nil SysWatchdog.fetch_remote_snapshot("bad host; rm -rf")
+  end
+
+  def test_capture2_deadline_term_kills_a_hung_child
+    started = Time.now
+    out, _err, status, timed_out = SysWatchdog.capture2_deadline(["sleep", "5"], deadline_s: 0.2)
+    elapsed = Time.now - started
+
+    assert timed_out
+    assert_equal "", out
+    refute status&.success?
+    assert_operator elapsed, :<, 3.0
+  end
+
+  def test_deliver_popen3_times_out_without_a_reply_and_kills_the_child
+    runner = make_runner(now: 1000, sender: nil, deliver_deadline_s: 0.2)
+    started = Time.now
+    reply_line, _err, status, timed_out = runner.send(:deliver_popen3, ["sh", "-c", "sleep 5"], {}, "{}")
+    elapsed = Time.now - started
+
+    assert timed_out
+    assert_nil reply_line
+    refute status&.success?
+    assert_operator elapsed, :<, 3.0
+  end
+
+  def test_status_remote_normalises_host_like_for_remote
+    snap = { user: "agent", ram_gb: 16.0, swap_gb: 0.0, disk: nil, processes: [], wals: [] }
+    SysWatchdog::Runner.for_remote("CoOp", snap, home: @tmp, now: 1000, sender: ->(_p) { true }).run
+
+    status_runner = SysWatchdog::Runner.new(host: SysWatchdog.normalize_host("CoOp"), remote: "CoOp", home: @tmp)
+    state = status_runner.load_state
+    refute_equal({ "items" => {}, "battery" => {} }, state)
   end
 end
