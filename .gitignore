@@ -34,7 +34,6 @@
 # btop rewrites its config on exit; track only the themes
 .config/btop/btop.conf
 channel.xml
-bin/awake
 bin/md2maildir
 bin/onedrive-index
 bin/outlook

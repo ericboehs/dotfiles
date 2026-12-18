@@ -1,0 +1,276 @@
+#!/bin/bash
+
+# awake — keep display awake during screen sharing sessions
+# Usage: awake [status|stop|on|off|dark|light] [--force]
+#   dark   dim displays to 0 but keep framebuffer alive (screenshots still work, no lock)
+#   light  restore brightness (also runs on `awake stop` if dark)
+
+PIDFILE="$HOME/.awake.pid"
+DARKFILE="$HOME/.awake-dark"
+POLL_INTERVAL=60
+TICKLE_TIMEOUT=120 # > POLL_INTERVAL, < 15-min (900s) MDM screensaver lock
+BRIGHTNESS_STEPS=16 # macOS brightness stops; 16x down guarantees 0 from any level
+
+# --- helpers ---
+
+is_screen_sharing() {
+    pgrep -x screensharingd >/dev/null 2>&1
+}
+
+is_on_battery() {
+    pmset -g batt | head -1 | grep -q "Battery Power"
+}
+
+is_running() {
+    [[ -f "$PIDFILE" ]] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null
+}
+
+is_dark() {
+    [[ -f "$DARKFILE" ]]
+}
+
+caffeinate_pid() {
+    local pid_file="$HOME/.awake-caffeinate.pid"
+    [[ -f "$pid_file" ]] && cat "$pid_file"
+}
+
+tickle_user() {
+    # Declare user active to reset MDM screensaver idle timer.
+    # NOTE: `caffeinate -u` without `-t` only lasts 5s, and
+    # `caffeinate -u -t N` blocks for N seconds, so background it
+    # and re-tickle every POLL_INTERVAL (60s < 900s MDM lock).
+    caffeinate -u -t "$TICKLE_TIMEOUT" >/dev/null 2>&1 &
+}
+
+start_caffeinate() {
+    caffeinate -d -i &
+    echo $! > "$HOME/.awake-caffeinate.pid"
+    tickle_user
+}
+
+stop_caffeinate() {
+    local cpid
+    cpid=$(caffeinate_pid)
+    if [[ -n "$cpid" ]] && kill -0 "$cpid" 2>/dev/null; then
+        kill "$cpid" 2>/dev/null
+    fi
+    rm -f "$HOME/.awake-caffeinate.pid"
+    # short-lived `caffeinate -u -t` tickles expire on their own; nothing to kill
+}
+
+dim_display() {
+    # Generic DDC externals first (no-op if tools absent).
+    if command -v ddcctl >/dev/null 2>&1; then
+        for d in 1 2 3; do
+            ddcctl -d "$d" -b 0 >/dev/null 2>&1 || true
+        done
+    fi
+    if command -v m1ddc >/dev/null 2>&1; then
+        m1ddc set brightness 0 >/dev/null 2>&1 || true
+    fi
+    # Internal + Apple displays: 16x brightness-down (F1).
+    # Framebuffer stays alive, so screenshots/AX keep working — unlike display sleep.
+    osascript -e 'tell application "System Events" to repeat 16 times
+        key code 122
+        delay 0.05
+    end repeat' >/dev/null 2>&1 || true
+}
+
+brighten_display() {
+    if command -v ddcctl >/dev/null 2>&1; then
+        for d in 1 2 3; do
+            ddcctl -d "$d" -b 100 >/dev/null 2>&1 || true
+        done
+    fi
+    if command -v m1ddc >/dev/null 2>&1; then
+        m1ddc set brightness 100 >/dev/null 2>&1 || true
+    fi
+    osascript -e 'tell application "System Events" to repeat 16 times
+        key code 120
+        delay 0.05
+    end repeat' >/dev/null 2>&1 || true
+}
+
+restore_if_dark() {
+    if is_dark; then
+        brighten_display
+        rm -f "$DARKFILE"
+    fi
+}
+
+cleanup() {
+    restore_if_dark
+    stop_caffeinate
+    rm -f "$PIDFILE"
+    echo "awake: stopped"
+    exit 0
+}
+
+# --- commands ---
+
+cmd_status() {
+    if is_running; then
+        echo "awake: running (pid $(cat "$PIDFILE"))"
+    else
+        echo "awake: not running"
+    fi
+
+    local cpid
+    cpid=$(caffeinate_pid)
+    if [[ -n "$cpid" ]] && kill -0 "$cpid" 2>/dev/null; then
+        echo "caffeinate: running (pid $cpid, tickle every ${POLL_INTERVAL}s)"
+    else
+        echo "caffeinate: not running"
+    fi
+
+    if is_dark; then
+        echo "display: dark (brightness 0, framebuffer alive)"
+    else
+        echo "display: bright"
+    fi
+
+    if is_screen_sharing; then
+        echo "screen sharing: active"
+    else
+        echo "screen sharing: inactive"
+    fi
+
+    if is_on_battery; then
+        echo "power: battery"
+    else
+        echo "power: AC"
+    fi
+}
+
+cmd_stop() {
+    if is_running; then
+        kill "$(cat "$PIDFILE")" 2>/dev/null
+        sleep 0.5
+    fi
+    # always clean up files — covers stale state and race conditions
+    restore_if_dark
+    stop_caffeinate
+    rm -f "$PIDFILE"
+    if [[ -n "${1:-}" ]]; then
+        echo "awake: stopped"
+    else
+        echo "awake: stopped"
+    fi
+}
+
+cmd_dark() {
+    if is_dark; then
+        echo "awake: already dark"
+        return
+    fi
+    if ! is_running; then
+        echo "awake: not running — start with \`awake on\` first (dark alone would still lock in 15 min)"
+        exit 1
+    fi
+    dim_display
+    touch "$DARKFILE"
+    echo "awake: dark (brightness 0, framebuffer alive, still tickling every ${POLL_INTERVAL}s)"
+    echo "note: generic HDMI/DP externals ignore brightness keys — use monitor buttons; stays unlocked via awake"
+}
+
+cmd_light() {
+    if ! is_dark; then
+        echo "awake: already bright"
+        return
+    fi
+    brighten_display
+    rm -f "$DARKFILE"
+    echo "awake: bright (restored to full; tap brightness-down a few times to taste)"
+}
+
+cmd_force_on() {
+    if is_running; then
+        echo "awake: already running (pid $(cat "$PIDFILE"))"
+        return
+    fi
+
+    start_caffeinate
+    echo $$ > "$PIDFILE"
+    trap cleanup INT TERM HUP
+
+    echo "awake: caffeinate forced on (tickle every ${POLL_INTERVAL}s, Ctrl+C to stop)"
+
+    while true; do
+        sleep "$POLL_INTERVAL" &
+        wait $! 2>/dev/null || break
+        tickle_user
+    done
+}
+
+cmd_monitor() {
+    local force="$1"
+
+    if is_running; then
+        echo "awake: already running (pid $(cat "$PIDFILE"))"
+        exit 0
+    fi
+
+    # battery check
+    if [[ "$force" != "true" ]] && is_on_battery; then
+        echo "awake: on battery power — not starting (use --force to override)"
+        exit 1
+    fi
+
+    # screen sharing check
+    if ! is_screen_sharing; then
+        echo "awake: no active screen sharing session detected"
+        exit 1
+    fi
+
+    echo $$ > "$PIDFILE"
+    trap cleanup INT TERM HUP
+
+    start_caffeinate
+    echo "awake: monitoring screen sharing (poll every ${POLL_INTERVAL}s + user-active tickle, Ctrl+C to stop)"
+
+    while true; do
+        sleep "$POLL_INTERVAL" &
+        wait $! 2>/dev/null || break
+
+        tickle_user
+
+        if ! is_screen_sharing; then
+            echo "awake: screen sharing ended"
+            cleanup
+        fi
+
+        if [[ "$force" != "true" ]] && is_on_battery; then
+            echo "awake: switched to battery power"
+            cleanup
+        fi
+    done
+}
+
+# --- main ---
+
+FORCE=false
+CMD=""
+
+# `awake dark off` means light (loop below would otherwise see two CMDs)
+if [[ "${1:-}" == "dark" && "${2:-}" == "off" ]]; then
+    CMD="light"
+else
+    for arg in "$@"; do
+        case "$arg" in
+            --force) FORCE=true ;;
+            status|stop|on|off|dark|light|bright) CMD="$arg" ;;
+            *) echo "awake: unknown argument '$arg'"; exit 1 ;;
+        esac
+    done
+    [[ "$CMD" == "bright" ]] && CMD="light"
+fi
+
+case "$CMD" in
+    status)  cmd_status ;;
+    stop)    cmd_stop ;;
+    off)     cmd_stop ;;
+    on)      cmd_force_on ;;
+    dark)    cmd_dark ;;
+    light)   cmd_light ;;
+    "")      cmd_monitor "$FORCE" ;;
+esac
