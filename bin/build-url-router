@@ -6,14 +6,23 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 SRC="$REPO_ROOT/tools/url-router/main.swift"
+ICON_GEN="$REPO_ROOT/tools/url-router/make-icon.swift"
 PLIST="$REPO_ROOT/tools/url-router/Info.plist"
 APP_DIR="${URL_ROUTER_APP_DIR:-$HOME/Applications/URL Router.app}"
 
-mkdir -p "$APP_DIR/Contents/MacOS"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$PLIST" "$APP_DIR/Contents/Info.plist"
+
+if [ -f "$ICON_GEN" ]; then
+  ICONSET="$(mktemp -d)/AppIcon.iconset"
+  /usr/bin/swift "$ICON_GEN" "$ICONSET"
+  /usr/bin/iconutil -c icns "$ICONSET" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
+  rm -rf "$(dirname "$ICONSET")"
+fi
 
 /usr/bin/swiftc -O -framework AppKit "$SRC" -o "$APP_DIR/Contents/MacOS/url-router"
 /usr/bin/codesign --force --sign - "$APP_DIR" >/dev/null 2>&1
+touch "$APP_DIR"
 
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 if [ -x "$LSREGISTER" ]; then
