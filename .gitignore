@@ -29,6 +29,7 @@
 !.config/btop/
 !.config/hammerspoon/
 !.config/rex/
+!.config/url-router/
 .config/mise/config.local.toml
 .config/nvim/lazy-lock.json
 # btop rewrites its config on exit; track only the themes

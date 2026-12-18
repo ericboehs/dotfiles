@@ -1,0 +1,18 @@
+# Hosts routed from e14 to gfew by URL Router.app (~/.config/url-router/gfe-hosts.txt).
+# Rules are evaluated top-to-bottom; first match wins.
+# - Exact host:       dvagov.sharepoint.com
+# - Subdomain glob:   *.va.gov   (matches sub.va.gov and a.b.va.gov, not bare va.gov)
+# - Local override:   !www.va.gov (forces local Safari even if a later wildcard matches)
+
+# Keep public VA sites and va.ghe.com local on e14
+!www.va.gov
+!va.gov
+!api.va.gov
+!va.ghe.com
+
+# VA SharePoint, internal VA portals, monitoring, and M365
+dvagov.sharepoint.com
+*.va.gov
+*.dynatrace-managed.com
+outlook.office365.com
+teams.microsoft.com
