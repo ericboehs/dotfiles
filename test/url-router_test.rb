@@ -3,19 +3,105 @@
 require "minitest/autorun"
 require "open3"
 require "tmpdir"
+require "fileutils"
 
 class UrlRouterTest < Minitest::Test
   REPO_ROOT = File.expand_path("..", __dir__)
-  BINARY = File.join(ENV.fetch("HOME"), "Applications/URL Router.app/Contents/MacOS/url-router")
+  SRC = File.join(REPO_ROOT, "tools/url-router/main.swift")
   CONFIG = File.join(REPO_ROOT, ".config/url-router/rules.txt")
   OPEN_ON_REMOTE = File.join(REPO_ROOT, "bin/open-on-remote")
 
-  def match(url, config: CONFIG)
-    skip "URL Router.app not built (run bin/build-url-router)" unless File.executable?(BINARY)
+  # Compiled once, from the current main.swift, rather than whatever happens to
+  # be installed at ~/Applications/URL Router.app — a stale build would pass or
+  # fail no matter what the source says. Skip only when swiftc itself is
+  # missing (Linux, CI); any other build failure is a real test failure.
+  SWIFTC = begin
+    path = `command -v swiftc 2>/dev/null`.strip
+    path.empty? ? nil : path
+  end
 
-    out, err, st = Open3.capture3(BINARY, "--match", "--config", config, url)
+  if SWIFTC
+    BUILD_DIR = Dir.mktmpdir("url-router-test-")
+    BINARY = File.join(BUILD_DIR, "url-router")
+    _build_out, BUILD_ERROR, build_status = Open3.capture3(
+      SWIFTC, "-O", "-framework", "AppKit", SRC, "-o", BINARY
+    )
+    BUILD_OK = build_status.success?
+    Minitest.after_run { FileUtils.remove_entry(BUILD_DIR) }
+  else
+    BINARY = nil
+    BUILD_OK = false
+    BUILD_ERROR = nil
+  end
+
+  def run_binary(*args)
+    skip "swiftc not found; can't compile tools/url-router/main.swift for tests" unless SWIFTC
+    assert BUILD_OK, "tools/url-router/main.swift failed to compile:\n#{BUILD_ERROR}"
+    Open3.capture3(BINARY, *args)
+  end
+
+  def match(url, config: CONFIG)
+    out, err, st = run_binary("--match", "--config", config, url)
     assert st.success?, "url-router --match failed: #{err}"
     out.strip
+  end
+
+  # --- helpers for bin/open-on-remote's test-only env overrides ---
+
+  def write_stub(dir, name, body)
+    path = File.join(dir, name)
+    File.write(path, body)
+    File.chmod(0o755, path)
+    path
+  end
+
+  # Records every invocation's argv (one per line) and stdin under $STUB_LOG_DIR,
+  # numbered in call order, so tests can assert on exact ssh/pbcopy/osascript/open
+  # invocations without touching the real binaries, the clipboard, or Notification
+  # Center.
+  RECORDER_PREAMBLE = <<~'SH'
+    #!/bin/bash
+    n_file="$STUB_LOG_DIR/.n"
+    n=0
+    [ -f "$n_file" ] && n=$(cat "$n_file")
+    n=$((n + 1))
+    echo "$n" > "$n_file"
+    printf '%s\n' "$@" > "$STUB_LOG_DIR/argv.$n"
+    cat > "$STUB_LOG_DIR/stdin.$n"
+  SH
+
+  def stub_recorder(dir, name, tail = "exit \"${STUB_EXIT_CODE:-0}\"\n")
+    write_stub(dir, name, RECORDER_PREAMBLE + tail)
+  end
+
+  def logged_calls(log_dir)
+    n = File.read(File.join(log_dir, ".n")).strip.to_i
+    (1..n).map do |i|
+      {
+        argv: File.read(File.join(log_dir, "argv.#{i}")).lines(chomp: true),
+        stdin: File.read(File.join(log_dir, "stdin.#{i}"))
+      }
+    end
+  rescue Errno::ENOENT
+    []
+  end
+
+  def run_open_on_remote(url, env = {}, extra_args = [])
+    Dir.mktmpdir do |dir|
+      log_dir = File.join(dir, "log")
+      Dir.mkdir(log_dir)
+      base_env = {
+        "URL_ROUTER_REMOTE_HOST" => "work-mac",
+        "URL_ROUTER_SSH_BIN" => stub_recorder(dir, "ssh"),
+        "URL_ROUTER_PBCOPY_BIN" => stub_recorder(dir, "pbcopy"),
+        "URL_ROUTER_OSASCRIPT_BIN" => stub_recorder(dir, "osascript"),
+        "URL_ROUTER_OPEN_BIN" => stub_recorder(dir, "open"),
+        "URL_ROUTER_SOCK_DIR" => File.join(dir, "sock"),
+        "STUB_LOG_DIR" => log_dir
+      }
+      out, err, st = Open3.capture3(base_env.merge(env), OPEN_ON_REMOTE, *extra_args, url)
+      yield out, err, st, log_dir
+    end
   end
 
   def test_routes_va_sharepoint_and_internal_va_to_remote
@@ -41,17 +127,33 @@ class UrlRouterTest < Minitest::Test
     assert_equal "msteams", match(join)
     assert_equal "msteams", match(launcher)
 
-    out, err, st = Open3.capture3(BINARY, "--rewrite-msteams", meet)
+    out, err, st = run_binary("--rewrite-msteams", meet)
     assert st.success?, err
     assert_equal "msteams://teams.microsoft.com/meet/260315734540902?p=sameGwZC7odkKDwrYG", out.strip
 
-    out, err, st = Open3.capture3(BINARY, "--rewrite-msteams", launcher)
+    out, err, st = run_binary("--rewrite-msteams", launcher)
     assert st.success?, err
     assert_equal "msteams://teams.microsoft.com/l/meetup-join/19:abc@thread.v2/0", out.strip
 
-    out, err, st = Open3.capture3(BINARY, "--rewrite-msteams", chat)
+    out, err, st = run_binary("--rewrite-msteams", chat)
     assert st.success?, err
     assert_equal "msteams://teams.microsoft.com/l/chat/19%3Ameeting_NTQyY2RlM2MtYjllNC00MGIwLTg1ODktNDljOTNhYzVhNjQx%40thread.v2/conversations?context=%7B%22contextType%22%3A%22chat%22%7D", out.strip
+  end
+
+  def test_path_matching_normalizes_dot_segments_and_only_checks_url_query_item
+    # /meet/../l/chat resolves to /l/chat, which isn't the msteams-local /meet
+    # prefix — it falls through to the remote-msteams catch-all instead.
+    assert_equal "remote-msteams", match("https://teams.microsoft.com/meet/../l/chat/19:abc@thread.v2")
+
+    # A decoy `x=/meet/` query param must not be enough to match the /meet
+    # prefix; only the `url` query item (as /dl/launcher actually uses) counts.
+    decoy = "https://teams.microsoft.com/dl/launcher/launcher.html" \
+            "?x=%2Fmeet%2F&url=%2F_%23%2Fl%2Fchat%2F19%3Aabc%40thread.v2"
+    assert_equal "remote-msteams", match(decoy)
+
+    # The real /dl/launcher wrapping still works.
+    launcher = "https://teams.microsoft.com/dl/launcher/launcher.html?url=%2F_%23%2Fl%2Fmeetup-join%2F19%3Aabc%40thread.v2%2F0"
+    assert_equal "msteams", match(launcher)
   end
 
   def test_keeps_public_va_ghe_and_general_web_local
@@ -73,7 +175,7 @@ class UrlRouterTest < Minitest::Test
         *.internal.test
         exact.example.org
       TXT
-      out, err, st = Open3.capture3(BINARY, "--remote-host", "--config", cfg)
+      out, err, st = run_binary("--remote-host", "--config", cfg)
       assert st.success?, err
       assert_equal "work-mac", out.strip
 
@@ -82,6 +184,16 @@ class UrlRouterTest < Minitest::Test
       assert_equal "remote", match("https://deep.sub.internal.test/a", config: cfg)
       assert_equal "local", match("https://internal.test/a", config: cfg)
       assert_equal "remote", match("https://EXACT.EXAMPLE.ORG/x", config: cfg)
+    end
+  end
+
+  def test_remote_host_directive_rejects_values_that_look_like_ssh_options
+    Dir.mktmpdir do |dir|
+      cfg = File.join(dir, "rules.txt")
+      File.write(cfg, "remote-host -oProxyCommand=whoami\n")
+      out, err, st = run_binary("--remote-host", "--config", cfg)
+      assert st.success?, err
+      assert_equal "", out.strip, "a remote-host value starting with - must be rejected"
     end
   end
 
@@ -97,5 +209,120 @@ class UrlRouterTest < Minitest::Test
     _out, err, st = Open3.capture3({ "URL_ROUTER_REMOTE_HOST" => "" }, OPEN_ON_REMOTE, "https://example.com")
     refute st.success?
     assert_includes err, "no remote host set"
+  end
+
+  def test_open_on_remote_rejects_host_that_looks_like_an_ssh_option
+    run_open_on_remote("https://example.com", {}, ["--host", "-oProxyCommand=whoami"]) do |_out, err, st, _log|
+      refute st.success?
+      assert_includes err, "refusing suspicious remote host"
+    end
+  end
+
+  def test_open_on_remote_sends_every_rejection_through_clipboard_and_notify_fallback
+    [
+      ["javascript:alert(1)", {}, []],
+      ["https://example.com", { "URL_ROUTER_REMOTE_HOST" => "" }, []],
+      ["https://example.com", {}, ["--host", "-oProxyCommand=whoami"]]
+    ].each do |url, env, extra_args|
+      run_open_on_remote(url, env, extra_args) do |_out, _err, st, log_dir|
+        refute st.success?
+        calls = logged_calls(log_dir)
+        pbcopy_calls = calls.select { |c| c[:argv].join.strip.empty? } # our stub pbcopy takes no args
+        assert_operator calls.length, :>=, 2, "expected pbcopy and osascript to both run"
+        assert pbcopy_calls.any? { |c| c[:stdin] == url }, "URL was not copied to the clipboard"
+      end
+    end
+  end
+
+  def test_open_on_remote_passes_url_only_over_stdin_with_keepalive_options
+    run_open_on_remote("https://example.com/a?b=c&d=e") do |_out, _err, st, log_dir|
+      assert st.success?
+      calls = logged_calls(log_dir)
+      ssh_call = calls.first
+      refute_nil ssh_call
+      assert_includes ssh_call[:argv], "ServerAliveInterval=3"
+      assert_includes ssh_call[:argv], "ServerAliveCountMax=2"
+      assert_includes ssh_call[:argv], "work-mac"
+      refute(ssh_call[:argv].any? { |a| a.include?("example.com") }, "URL leaked into argv instead of stdin")
+      assert_equal "https://example.com/a?b=c&d=e\n", ssh_call[:stdin]
+    end
+  end
+
+  def test_open_on_remote_focuses_screen_sharing_only_after_success
+    run_open_on_remote("https://example.com") do |_out, _err, st, log_dir|
+      assert st.success?
+      open_calls = logged_calls(log_dir).select { |c| c[:argv].any? { |a| a.include?("Screen Sharing.app") } }
+      assert_equal 1, open_calls.length
+    end
+
+    run_open_on_remote("https://example.com", "STUB_EXIT_CODE" => "1") do |_out, _err, st, log_dir|
+      refute st.success?
+      open_calls = logged_calls(log_dir).select { |c| c[:argv].any? { |a| a.include?("Screen Sharing.app") } }
+      assert_equal 0, open_calls.length, "Screen Sharing must not be raised before ssh has succeeded"
+    end
+  end
+
+  def test_open_on_remote_retries_with_dash_s_none_after_a_hung_control_master
+    hang_ssh = <<~'SH'
+      #!/bin/bash
+      n_file="$STUB_LOG_DIR/.n"
+      n=0
+      [ -f "$n_file" ] && n=$(cat "$n_file")
+      n=$((n + 1))
+      echo "$n" > "$n_file"
+      printf '%s\n' "$@" > "$STUB_LOG_DIR/argv.$n"
+      cat > "$STUB_LOG_DIR/stdin.$n"
+      case " $* " in
+        *" -O exit "*) exit 0 ;;
+        *" -S none "*) exit 0 ;;
+        *) exec sleep 30 ;; # exec so TERM/KILL on this pid actually stops the sleep
+      esac
+    SH
+
+    Dir.mktmpdir do |dir|
+      log_dir = File.join(dir, "log")
+      Dir.mkdir(log_dir)
+      ssh_stub = write_stub(dir, "ssh", hang_ssh)
+      env = {
+        "URL_ROUTER_REMOTE_HOST" => "work-mac",
+        "URL_ROUTER_REMOTE_TIMEOUT" => "0", # hard limit = timeout_s + 5 = 5s
+        "URL_ROUTER_SSH_BIN" => ssh_stub,
+        "URL_ROUTER_PBCOPY_BIN" => stub_recorder(dir, "pbcopy"),
+        "URL_ROUTER_OSASCRIPT_BIN" => stub_recorder(dir, "osascript"),
+        "URL_ROUTER_OPEN_BIN" => stub_recorder(dir, "open"),
+        "URL_ROUTER_SOCK_DIR" => File.join(dir, "sock"),
+        "STUB_LOG_DIR" => log_dir
+      }
+
+      started = Time.now
+      out, err, st = Open3.capture3(env, OPEN_ON_REMOTE, "https://example.com")
+      elapsed = Time.now - started
+
+      assert st.success?, "expected the -S none retry to succeed: #{err}\n#{out}"
+      assert_operator elapsed, :<, 15, "hard limit should kill the hung ssh in ~5s, not run to completion"
+
+      calls = logged_calls(log_dir)
+      assert_operator calls.length, :>=, 3, "expected: hung attempt, ControlMaster teardown, -S none retry"
+      assert_includes calls[0][:argv], "ControlMaster=auto"
+      assert_includes calls[1][:argv], "-O"
+      assert_includes calls[1][:argv], "exit"
+      assert_equal "work-mac", calls[1][:argv].last
+      assert_includes calls[2][:argv], "none"
+    end
+  end
+
+  def test_open_on_remote_sock_dir_hijack_guard
+    Dir.mktmpdir do |dir|
+      elsewhere = File.join(dir, "elsewhere")
+      Dir.mkdir(elsewhere)
+      sock_dir = File.join(dir, "sock")
+      File.symlink(elsewhere, sock_dir)
+
+      env = { "URL_ROUTER_SOCK_DIR" => sock_dir }
+      run_open_on_remote("https://example.com", env) do |_out, err, st, _log|
+        refute st.success?
+        assert_includes err, "refusing to use"
+      end
+    end
   end
 end
