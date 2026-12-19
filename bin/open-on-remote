@@ -13,10 +13,40 @@
 #   URL_ROUTER_REMOTE_HOST     SSH host alias (overridden by --host)
 #   URL_ROUTER_REMOTE_BROWSER  Optional macOS app name on the remote Mac
 #   URL_ROUTER_REMOTE_TIMEOUT  SSH ConnectTimeout seconds (default: 5)
+#
+# Test-only overrides (point at stubs to assert argv/stdin without touching
+# the real ssh/pbcopy/osascript/open or /tmp/url-router-<uid>):
+#   URL_ROUTER_SSH_BIN, URL_ROUTER_PBCOPY_BIN, URL_ROUTER_OSASCRIPT_BIN,
+#   URL_ROUTER_OPEN_BIN, URL_ROUTER_SOCK_DIR
 
 require "fileutils"
 require "open3"
 require "uri"
+
+HOST_RE = /\A[\w.@-]+\z/.freeze
+
+ssh_bin = ENV["URL_ROUTER_SSH_BIN"] || "/usr/bin/ssh"
+pbcopy_bin = ENV["URL_ROUTER_PBCOPY_BIN"] || "/usr/bin/pbcopy"
+osascript_bin = ENV["URL_ROUTER_OSASCRIPT_BIN"] || "/usr/bin/osascript"
+open_bin = ENV["URL_ROUTER_OPEN_BIN"] || "/usr/bin/open"
+
+# Copies the URL to the clipboard and raises a notification so a click is never
+# silently lost, then exits non-zero. Used for every failure that happens once
+# we have a URL in hand (rejected URL, missing host, unreachable remote Mac).
+fail_with_fallback = lambda do |reason, url|
+  begin
+    Open3.capture2(pbcopy_bin, stdin_data: url)
+  rescue StandardError
+    nil
+  end
+  msg = "#{reason} — URL copied to clipboard."
+  system(
+    osascript_bin, "-e",
+    "display notification #{msg.inspect} with title \"URL Router\""
+  )
+  warn "open-on-remote: #{reason}"
+  exit 1
+end
 
 focus = true
 host = ENV["URL_ROUTER_REMOTE_HOST"].to_s.strip
@@ -42,9 +72,10 @@ if url.empty?
   exit 2
 end
 
-if host.empty?
-  warn "open-on-remote: no remote host set (pass --host ALIAS or set remote-host in rules.txt)"
-  exit 2
+fail_with_fallback.call("no remote host set (pass --host ALIAS or set remote-host in rules.txt)", url) if host.empty?
+
+unless host.match?(HOST_RE) && !host.start_with?("-")
+  fail_with_fallback.call("refusing suspicious remote host #{host.inspect}", url)
 end
 
 begin
@@ -53,17 +84,25 @@ begin
     raise URI::InvalidURIError, "only http/https/msteams URLs supported"
   end
 rescue URI::InvalidURIError => e
-  warn "open-on-remote: invalid URL: #{e.message}"
-  exit 2
+  fail_with_fallback.call("invalid URL: #{e.message}", url)
 end
 
 timeout_s = ENV.fetch("URL_ROUTER_REMOTE_TIMEOUT", "5").to_i
 
 # Keep Unix socket path short (macOS SUN_LEN limit is 104 bytes) in a private 0700 dir.
-sock_dir = "/tmp/url-router-#{Process.uid}"
-FileUtils.mkdir_p(sock_dir)
+# lstat first: if another user raced us to create it, bail instead of letting
+# FileUtils.mkdir_p/File.chmod raise EPERM with no fallback.
+sock_dir = ENV["URL_ROUTER_SOCK_DIR"] || "/tmp/url-router-#{Process.uid}"
+begin
+  st = File.lstat(sock_dir)
+  if st.symlink? || st.uid != Process.uid
+    fail_with_fallback.call("refusing to use #{sock_dir} (symlink or owned by uid #{st.uid})", url)
+  end
+rescue Errno::ENOENT
+  FileUtils.mkdir_p(sock_dir)
+end
 File.chmod(0o700, sock_dir)
-control_path = File.join(sock_dir, "%h-%p")
+control_path = File.join(sock_dir, "%C")
 
 # Detach remote `open` with redirected FDs so ssh returns immediately instead of
 # waiting for Safari/Edge/Teams to finish loading or closing inherited pipes.
@@ -78,16 +117,17 @@ remote_cmd =
 
 stdin_payload = use_browser ? "#{browser}\n#{url}\n" : "#{url}\n"
 
-# Bring Screen Sharing forward right away when already running so the transition feels instant.
-if focus && system("/usr/bin/pgrep", "-xq", "Screen Sharing")
-  system("/usr/bin/open", "-a", "/System/Applications/Utilities/Screen Sharing.app")
-end
-
-ssh_cmd = [
-  "/usr/bin/ssh",
+ssh_base_opts = [
   "-o", "BatchMode=yes",
   "-o", "ConnectTimeout=#{timeout_s}",
-  "-o", "ClearAllForwardings=yes",
+  "-o", "ServerAliveInterval=3",
+  "-o", "ServerAliveCountMax=2",
+  "-o", "ClearAllForwardings=yes"
+]
+
+ssh_cmd = [
+  ssh_bin,
+  *ssh_base_opts,
   "-o", "ControlMaster=auto",
   "-o", "ControlPersist=10m",
   "-o", "ControlPath=#{control_path}",
@@ -95,21 +135,72 @@ ssh_cmd = [
   remote_cmd
 ]
 
-_out, err, status = Open3.capture3(*ssh_cmd, stdin_data: stdin_payload)
+# Falls back to -S none (connection sharing disabled) on retry so a dead
+# ControlMaster socket can't wedge the retry too.
+retry_cmd = [ssh_bin, *ssh_base_opts, "-S", "none", host, remote_cmd]
 
-if status.success?
-  if focus && !system("/usr/bin/pgrep", "-xq", "Screen Sharing")
-    system("/usr/bin/open", "-a", "/System/Applications/Utilities/Screen Sharing.app")
+# Runs an ssh command with a hard wall-clock limit that actually kills the
+# process tree, because ConnectTimeout only bounds the initial TCP connect —
+# not a ControlMaster socket that has gone stale after sleep or a network change.
+def run_with_hard_limit(cmd, stdin_payload, limit)
+  out = +""
+  err = +""
+  status = nil
+  timed_out = false
+  Open3.popen3(*cmd) do |sin, sout, serr, wait_thr|
+    sin.write(stdin_payload)
+    sin.close
+    out_t = Thread.new { out << sout.read.to_s }
+    err_t = Thread.new { err << serr.read.to_s }
+    if wait_thr.join(limit)
+      status = wait_thr.value
+    else
+      timed_out = true
+      pid = wait_thr.pid
+      begin
+        Process.kill("TERM", pid)
+      rescue StandardError
+        nil
+      end
+      wait_thr.join(2)
+      begin
+        Process.kill("KILL", pid)
+      rescue StandardError
+        nil
+      end
+      wait_thr.join
+      status = wait_thr.value
+    end
+    out_t.join
+    err_t.join
+  end
+  [status, out, err, timed_out]
+end
+
+hard_limit = timeout_s + 5
+status, _out, err, timed_out = run_with_hard_limit(ssh_cmd, stdin_payload, hard_limit)
+
+if timed_out
+  # Tear down the (likely dead) ControlMaster, then retry once bypassing it.
+  system(ssh_bin, "-o", "ControlPath=#{control_path}", "-O", "exit", host,
+         out: File::NULL, err: File::NULL)
+  status, _out, err, timed_out = run_with_hard_limit(retry_cmd, stdin_payload, hard_limit)
+end
+
+if !timed_out && status&.success?
+  # Bring Screen Sharing forward only once the remote open has actually
+  # succeeded — doing it earlier meant a failure notification could land
+  # behind a Screen Sharing window that had already been raised for nothing.
+  if focus
+    system(open_bin, "-a", "/System/Applications/Utilities/Screen Sharing.app")
   end
   exit 0
 end
 
 # Fallback on unreachable remote Mac: copy URL to clipboard and notify so the click isn't lost.
-Open3.capture2("/usr/bin/pbcopy", stdin_data: url) rescue nil
-msg = "Could not reach #{host} — URL copied to clipboard."
-system(
-  "/usr/bin/osascript", "-e",
-  "display notification #{msg.inspect} with title \"URL Router\""
-)
-warn "open-on-remote: ssh to #{host} failed (#{err.lines.grep_v(/^bind \[/).join.strip})"
-exit 1
+reason = if timed_out
+  "ssh to #{host} timed out"
+else
+  "ssh to #{host} failed (#{err.lines.grep_v(/^bind \[/).join.strip})"
+end
+fail_with_fallback.call(reason, url)
