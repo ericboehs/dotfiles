@@ -22,7 +22,13 @@ is_on_battery() {
 }
 
 is_running() {
-    [[ -f "$PIDFILE" ]] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null
+    [[ -f "$PIDFILE" ]] || return 1
+    local pid
+    pid="$(cat "$PIDFILE")"
+    # A bare `kill -0` only proves the pid is alive, not that it's still us —
+    # pids get reused, and a stale pidfile pointing at an unrelated process
+    # would otherwise block every future `awake on`.
+    kill -0 "$pid" 2>/dev/null && ps -p "$pid" -o command= 2>/dev/null | grep -q awake
 }
 
 is_dark() {
