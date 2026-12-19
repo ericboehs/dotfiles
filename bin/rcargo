@@ -13,6 +13,13 @@
 # keeps plain cargo test.
 set -uo pipefail
 remotes=(gfew coop)
+# A hold on gfew (Eric benchmarking there): ~/.local/state/rcargo/hold-gfew holds an epoch; until
+# then gfew gets no builds, and a run pinned to gfew goes to coop instead.
+hold=$(cat ~/.local/state/rcargo/hold-gfew 2>/dev/null)
+if [ -n "$hold" ] && [ "$(date +%s)" -lt "$hold" ] 2>/dev/null; then
+  remotes=(coop)
+  [ "${RCARGO_HOST:-}" = gfew ] && { export RCARGO_HOST=coop; echo "rcargo: gfew is on hold; using coop" >&2; }
+fi
 if [[ $# == 1 && $1 == --hosts ]]; then
   printf '%s\n' "${remotes[@]}"
   exit 0
