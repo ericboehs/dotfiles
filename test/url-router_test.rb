@@ -325,4 +325,55 @@ class UrlRouterTest < Minitest::Test
       end
     end
   end
+  def test_open_on_remote_kills_the_whole_ssh_group_and_bounds_the_teardown
+    # The hung ssh and its -O exit both leave a child holding stderr open, as a
+    # ProxyCommand helper would; only a process-group kill lets the click finish.
+    hang_ssh = <<~'SH'
+      #!/bin/bash
+      n_file="$STUB_LOG_DIR/.n"
+      n=0
+      [ -f "$n_file" ] && n=$(cat "$n_file")
+      n=$((n + 1))
+      echo "$n" > "$n_file"
+      printf '%s\n' "$@" > "$STUB_LOG_DIR/argv.$n"
+      cat > "$STUB_LOG_DIR/stdin.$n"
+      case " $* " in
+        *" -S none "*) exit 0 ;;
+        *) sleep 60 & wait ;;
+      esac
+    SH
+
+    Dir.mktmpdir do |dir|
+      log_dir = File.join(dir, "log")
+      Dir.mkdir(log_dir)
+      env = {
+        "URL_ROUTER_REMOTE_HOST" => "work-mac",
+        "URL_ROUTER_REMOTE_TIMEOUT" => "0",
+        "URL_ROUTER_SSH_BIN" => write_stub(dir, "ssh", hang_ssh),
+        "URL_ROUTER_PBCOPY_BIN" => stub_recorder(dir, "pbcopy"),
+        "URL_ROUTER_OSASCRIPT_BIN" => stub_recorder(dir, "osascript"),
+        "URL_ROUTER_OPEN_BIN" => stub_recorder(dir, "open"),
+        "URL_ROUTER_SOCK_DIR" => File.join(dir, "sock"),
+        "STUB_LOG_DIR" => log_dir
+      }
+
+      started = Time.now
+      _out, err, st = Open3.capture3(env, OPEN_ON_REMOTE, "https://example.com")
+      elapsed = Time.now - started
+
+      assert st.success?, "expected the -S none retry to succeed: #{err}"
+      assert_operator elapsed, :<, 25, "a child holding the pipe must not outlive the hard limit"
+    end
+  end
+
+  def test_open_on_remote_falls_back_when_ssh_cannot_run
+    Dir.mktmpdir do |dir|
+      env = { "URL_ROUTER_SSH_BIN" => File.join(dir, "no-such-ssh") }
+      run_open_on_remote("https://example.com/x", env) do |_out, err, st, log_dir|
+        refute st.success?
+        assert_includes err, "could not run"
+        assert(logged_calls(log_dir).any? { |c| c[:stdin] == "https://example.com/x" }, "URL was not copied")
+      end
+    end
+  end
 end

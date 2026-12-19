@@ -101,7 +101,11 @@ begin
 rescue Errno::ENOENT
   FileUtils.mkdir_p(sock_dir)
 end
-File.chmod(0o700, sock_dir)
+begin
+  File.chmod(0o700, sock_dir)
+rescue SystemCallError => e
+  fail_with_fallback.call("can't secure #{sock_dir}: #{e.message}", url)
+end
 control_path = File.join(sock_dir, "%C")
 
 # Detach remote `open` with redirected FDs so ssh returns immediately instead of
@@ -147,7 +151,7 @@ def run_with_hard_limit(cmd, stdin_payload, limit)
   err = +""
   status = nil
   timed_out = false
-  Open3.popen3(*cmd) do |sin, sout, serr, wait_thr|
+  Open3.popen3(*cmd, pgroup: true) do |sin, sout, serr, wait_thr|
     sin.write(stdin_payload)
     sin.close
     out_t = Thread.new { out << sout.read.to_s }
@@ -158,13 +162,13 @@ def run_with_hard_limit(cmd, stdin_payload, limit)
       timed_out = true
       pid = wait_thr.pid
       begin
-        Process.kill("TERM", pid)
+        Process.kill("TERM", -pid)
       rescue StandardError
         nil
       end
       wait_thr.join(2)
       begin
-        Process.kill("KILL", pid)
+        Process.kill("KILL", -pid)
       rescue StandardError
         nil
       end
@@ -178,13 +182,16 @@ def run_with_hard_limit(cmd, stdin_payload, limit)
 end
 
 hard_limit = timeout_s + 5
-status, _out, err, timed_out = run_with_hard_limit(ssh_cmd, stdin_payload, hard_limit)
+begin
+  status, _out, err, timed_out = run_with_hard_limit(ssh_cmd, stdin_payload, hard_limit)
 
-if timed_out
-  # Tear down the (likely dead) ControlMaster, then retry once bypassing it.
-  system(ssh_bin, "-o", "ControlPath=#{control_path}", "-O", "exit", host,
-         out: File::NULL, err: File::NULL)
-  status, _out, err, timed_out = run_with_hard_limit(retry_cmd, stdin_payload, hard_limit)
+  if timed_out
+    # Tear down the (likely dead) ControlMaster, bounded too, then retry once bypassing it.
+    run_with_hard_limit([ssh_bin, "-o", "ControlPath=#{control_path}", "-O", "exit", host], "", 5)
+    status, _out, err, timed_out = run_with_hard_limit(retry_cmd, stdin_payload, hard_limit)
+  end
+rescue SystemCallError, IOError => e
+  fail_with_fallback.call("ssh to #{host} could not run: #{e.message}", url)
 end
 
 if !timed_out && status&.success?

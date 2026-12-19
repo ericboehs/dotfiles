@@ -251,6 +251,14 @@ final class RouterAppDelegate: NSObject, NSApplicationDelegate {
                 proc.waitUntilExit()
             } catch {
                 fputs("url-router: failed to launch \(remoteOpenerPath): \(error)\n", stderr)
+                DispatchQueue.main.sync {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(url.absoluteString, forType: .string)
+                }
+                let note = Process()
+                note.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+                note.arguments = ["-e", "on run argv", "-e", "display notification (item 1 of argv) with title \"URL Router\"", "-e", "end run", "Couldn't open on the remote Mac; the link is on the clipboard."]
+                try? note.run()
             }
         }
     }
