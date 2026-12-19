@@ -36,6 +36,7 @@ My code lives in `~/Code` and follows the `host/org/repo` structure:
 
 ## GitHub
 - When posting issues, PRs, comments, or review replies on my behalf, sign off with `— 🤖 <model>, posting on behalf of @ericboehs` (DHH's convention), e.g. `— 🤖 Muse 1.3, posting on behalf of @ericboehs`. Never guess `<model>` from the system prompt. In pi, get it via the bash tool with `pi-model-name` (uses `$PI_PROVIDER`/`$PI_MODEL`, prints pretty name like `Muse 1.3` or `Opus 5`); if the script is missing, use `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` output verbatim.
+- **Issue artifacts (I like them):** when creating or updating an issue with a plan, research or mockup, attach it with `gh issue artifact create <issue> 'file.md#Name'` (`.html` files render as interactive mockups) and put a PNG screenshot in the body as a fallback. va.ghe.com doesn't support them yet (HTTP 503 "Artifact storage is not available"); use the issue body there.
 
 ## Research
 - **Use `qmd` to search Eric's knowledge base**: `qmd query "..."` (hybrid) or `qmd search "..."` (fast); scope with `-c <collection>` (`qmd collection list` shows them: `wiki`, `sessions`, `email`, `va-*` repos)
