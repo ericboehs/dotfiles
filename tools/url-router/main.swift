@@ -20,17 +20,40 @@ struct HostRule {
         guard hostMatch else { return false }
 
         guard let prefix = pathPrefix else { return true }
-        let path = url.path.lowercased()
+        let path = HostRule.normalizedPath(url.path.lowercased())
         if path == prefix || path.hasPrefix(prefix + "/") {
             return true
         }
         // Teams /dl/launcher wraps deep links in ?url=%2F_%23%2Fl%2Fmeetup-join%2F...
+        // Only the `url` query item is inspected (not the whole query string), and
+        // the wrapped path is normalized the same way as the outer one.
         if path.hasPrefix("/dl/launcher"),
-           let q = url.query?.removingPercentEncoding?.lowercased(),
-           q.contains(prefix + "/") || q.hasSuffix(prefix) {
-            return true
+           let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           let wrapped = comps.queryItems?.first(where: { $0.name.lowercased() == "url" })?.value {
+            var inner = (wrapped.removingPercentEncoding ?? wrapped).lowercased()
+            if inner.hasPrefix("/_#") { inner.removeFirst(3) }
+            else if inner.hasPrefix("#") { inner.removeFirst(1) }
+            let innerPath = HostRule.normalizedPath(inner)
+            if innerPath == prefix || innerPath.hasPrefix(prefix + "/") {
+                return true
+            }
         }
         return false
+    }
+
+    // Resolves "." and ".." path segments so a crafted path like "/meet/../l/chat"
+    // can't slip past a prefix check by not looking like what it actually resolves to.
+    static func normalizedPath(_ path: String) -> String {
+        var stack: [Substring] = []
+        for part in path.split(separator: "/", omittingEmptySubsequences: true) {
+            if part == "." { continue }
+            if part == ".." {
+                if !stack.isEmpty { stack.removeLast() }
+                continue
+            }
+            stack.append(part)
+        }
+        return "/" + stack.joined(separator: "/")
     }
 }
 
@@ -38,6 +61,16 @@ struct RouterConfig {
     let remoteHost: String?
     let remoteBrowser: String?
     let rules: [HostRule]
+}
+
+// Mirrors bin/open-on-remote's HOST_RE (/\A[\w.@-]+\z/, no leading "-"): a
+// remote-host value starting with "-" would be read as an ssh option, and
+// anything outside this set has no business in an SSH host alias anyway.
+func isValidRemoteHost(_ s: String) -> Bool {
+    guard !s.isEmpty, !s.hasPrefix("-") else { return false }
+    let allowed = CharacterSet(charactersIn:
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._@-")
+    return s.unicodeScalars.allSatisfy { allowed.contains($0) }
 }
 
 func loadConfig(from path: String) -> RouterConfig {
@@ -59,7 +92,7 @@ func loadConfig(from path: String) -> RouterConfig {
         if lower.hasPrefix("remote-host ") || lower.hasPrefix("remote-host=") {
             let val = String(trimmed.dropFirst("remote-host".count))
                 .trimmingCharacters(in: CharacterSet(charactersIn: " =:\t"))
-            if !val.isEmpty { remoteHost = val }
+            if !val.isEmpty && isValidRemoteHost(val) { remoteHost = val }
             continue
         }
         if lower.hasPrefix("remote-browser ") || lower.hasPrefix("remote-browser=") {
