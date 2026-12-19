@@ -15,7 +15,7 @@ Built for a two-Mac workflow (e.g., personal/dev Mac + remote work Mac accessed 
 - **Instant focus switch:** brings macOS **Screen Sharing** to the front when a URL is sent to the remote Mac.
 - **Safe URL handling:** passes URLs over SSH `stdin` (never interpolated into a remote shell command), so complex SharePoint/Teams query strings (`&`, `%`, `{`, `}`, `(`, `)`) work untouched.
 - **Path-aware routing & Teams split:** keep Teams meeting join links (`/meet`, `/l/meetup-join`, `/dl/launcher`) launching local **Microsoft Teams.app** via `msteams://` (for local mic/camera), while sending Teams chat/channel/message links to **Microsoft Teams.app on the remote Mac** via `msteams://`.
-- **Offline fallback:** if the remote Mac is unreachable, copies the URL to your clipboard and shows a macOS notification so the click isn't lost.
+- **Offline fallback:** if the remote Mac is unreachable or a stale SSH `ControlMaster` socket hangs (e.g. after sleep/network changes), a hard time limit kills the attempt, retries once bypassing the socket, then — on any failure — copies the URL to your clipboard and shows a macOS notification so the click isn't lost.
 - **Generated native icon:** `make-icon.swift` renders a multi-resolution macOS squircle `AppIcon.icns` during build.
 
 ## Files
@@ -87,6 +87,9 @@ Test rule matching or rewrites without opening any browser:
 ~/Applications/URL\ Router.app/Contents/MacOS/url-router --rewrite-msteams "https://teams.microsoft.com/meet/123456"
 ruby test/url-router_test.rb
 ```
+`test/url-router_test.rb` compiles `main.swift` from source into a temp dir for
+each run (skipped only if `swiftc` is missing), so it always tests the current
+source rather than whatever happens to be installed.
 
 Test end-to-end before switching your default browser:
 ```sh
@@ -101,3 +104,8 @@ Optional environment variables:
 - `URL_ROUTER_REMOTE_BROWSER` — fallback remote browser app name when `remote-browser` is omitted
 - `URL_ROUTER_REMOTE_TIMEOUT` — SSH `ConnectTimeout` in seconds (default: `5`)
 - `URL_ROUTER_LOCAL_BROWSER` — override local browser path (default: Safari via `com.apple.Safari`)
+
+`bin/open-on-remote` also has test-only overrides (point at stubs to assert
+argv/stdin without touching the real ssh, clipboard, notifications, or focus):
+`URL_ROUTER_SSH_BIN`, `URL_ROUTER_PBCOPY_BIN`, `URL_ROUTER_OSASCRIPT_BIN`,
+`URL_ROUTER_OPEN_BIN`, `URL_ROUTER_SOCK_DIR`.
