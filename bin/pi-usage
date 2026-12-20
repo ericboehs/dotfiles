@@ -765,7 +765,8 @@ def bar(pct, elapsed, color, enabled)
   tick = (BAR_WIDTH * elapsed.to_f / 100).round.clamp(0, BAR_WIDTH)
   (1..BAR_WIDTH).map do |i|
     if i == tick
-      paint(i <= fill ? "┃" : "│", "97", enabled)
+      # ┃ only when usage is actually ahead of the clock, not when rounding lands both in one cell.
+      paint(i <= fill && pct > elapsed.to_f ? "┃" : "│", "97", enabled)
     elsif i <= fill
       paint("█", color, enabled)
     else
