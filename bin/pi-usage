@@ -275,11 +275,9 @@ def paint(text, code, enabled)
   "\e[#{code}m#{text}\e[0m"
 end
 
-# Severity color for a percentage: green < 50, yellow < 80, red otherwise.
-# Green: nothing to do. Yellow: watch it. Red: it runs out before the reset (or
-# already has). A cell takes the worse of its two signals, because 28% is calm
-# on its own but not when it is 14pp ahead of the clock: at that rate the weekly
-# cap lands days before the window does.
+# Severity color for a percentage: green < 50, yellow < 80, red otherwise. Used
+# only when a window has no clock to pace against, or pacing is off: otherwise
+# both views colour by pace (bar_level).
 LEVEL_COLORS = %w[32 33 31].freeze
 
 def pct_level(pct)
@@ -633,9 +631,11 @@ rows = sorted.map do |key|
   row_reset = reset_label(entry)
   if opts[:grid]
     wins = windows(text)
-    wins.each do |win|
+    wins.each_with_index do |win, index|
       win[:bucket] = bucket_of(win)
-      win[:delta] = pace_delta(win)
+      # The same clock the bars pace against, so both views agree on colour and arrow.
+      elapsed = elapsed_pct(win, bar_reset(entry, win, index, wins.length), now)
+      win[:delta] = elapsed ? win[:pct] - elapsed : pace_delta(win)
       win[:reset] = window_reset(win, entry, row_reset, wins.length == 1)
     end
   else
@@ -692,8 +692,8 @@ def build_cell(entries, pacing)
       plain << " · "
     end
     pct = "#{entry[:shown] || '100'}%"
-    # One color per window: the worse of how full it is and how fast it is filling.
-    color = LEVEL_COLORS[[pct_level(entry[:pct]), pacing ? pace_level(entry[:delta]) : 0].max]
+    # One color per window, the same as its bar: its pace (bar_level), or how full it is with pacing off.
+    color = LEVEL_COLORS[pacing ? bar_level(entry[:pct], entry[:delta]) : pct_level(entry[:pct])]
     parts << [pct, color]
     plain << pct
     delta = entry[:delta]
@@ -786,6 +786,9 @@ def bar(pct, elapsed, color, enabled)
     elsif i <= fill
       paint("█", color, enabled)
     else
+      # Elapsed is a solid mid grey with colour on: dim ▒ and ░ were two near-identical greys on light themes.
+      next paint("█", "38;5;245", enabled) if enabled && i < tick
+
       paint(i < tick ? "▒" : "░", "2", enabled)
     end
   end.join

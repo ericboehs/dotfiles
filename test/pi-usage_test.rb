@@ -153,7 +153,8 @@ class UsageTest < Minitest::Test
     soon = (Time.now + 16_200).to_i * 1000 # 10% gone
     File.write("#{@dir}/usage-cache.json", JSON.generate({
       'codex-window' => entry('5H: 85%', resetMs: reset),
-      'grok-window' => entry('5H: 30%', resetMs: soon)
+      'grok-window' => entry('5H: 30%', resetMs: soon),
+      'opencode-go-window' => entry('5H: 10%', resetMs: reset)
     }))
     out = tty_usage('--cached')
     full_but_on_pace = out.lines.find { |l| l.include?('openai') }
@@ -163,6 +164,11 @@ class UsageTest < Minitest::Test
     assert_includes early_but_ahead, "\e[31m█"
     assert_includes out, "\e[39m█"
     refute_match(/[│┃]/, out)
+    assert_includes out, "\e[38;5;245m█"
+    refute_includes out, '▒'
+    grid = tty_usage('--cached', '--grid')
+    assert_match(/\e\[32m85%/, grid)
+    assert_match(/\e\[31m30%/, grid)
   end
 
   def test_cached
