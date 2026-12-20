@@ -28,7 +28,9 @@ HELP = <<~TEXT
         --stale MIN      Exit 1 if any shown entry is older than MIN minutes
         --hide NAMES     Hide providers for this run (comma-separated)
         --show NAMES     Unhide providers hidden in the config, for this run
-        --inactive       Show providers with no age (idle: not polled lately)
+        --inactive       Show idle providers (no age, or older than the idle cutoff)
+        --idle-after H   Hours without a fetch before a provider counts as idle
+                         (default 48; 0 = only providers never fetched)
         --all            Ignore the config's hide list and show inactive ones
         --no-pace        Drop the pace arrows
         --no-age         Drop the AGE column
@@ -40,13 +42,14 @@ HELP = <<~TEXT
 
   Config: $XDG_CONFIG_HOME/pi-usage/config.json (default ~/.config/pi-usage):
 
-    { "hide": ["baseten"], "sort": "usage", "hideInactive": true,
+    { "hide": ["baseten"], "sort": "usage", "hideInactive": true, "idleAfterHours": 48,
       "pacing": true, "age": true, "reset": true, "color": true }
 
   Each window chip lands in the column for its length (5h, 1d, 7d, or the
   monthly cycle); a provider with several windows fills several columns, and a
   column appears only when something has data for it. Dollar budgets that are
-  not windows (Baseten, Cursor, Ollama, OpenRouter) get the SPEND column.
+  not windows (Baseten, Cursor, Ollama, OpenRouter, OpenAI API,
+  Claude API, Fireworks) get the SPEND column.
   The second line under each cell is that window's own reset, so a plan with a
   5h and a 7d cap shows both. PACE rides in the cell: ↓ means you are ahead of
   pace (more used than time spent — slow down), ↑ means behind (you can speed
@@ -55,7 +58,8 @@ HELP = <<~TEXT
   green when there is nothing to do, yellow when either the fill or the pace
   wants watching, and red when it will run out before the reset. The arrow is
   colored by pace alone, so ↑ stays green even on a nearly full window. A provider is
-  inactive when the cache has no fetchedAt: those chips only refresh while you
+  inactive when the cache has no fetchedAt, or its last fetch is older than
+  the idle cutoff (48 hours by default): those chips only refresh while you
   are on that provider.
 TEXT
 
@@ -71,7 +75,11 @@ DRIVERS = {
   "opencode-go-window" => ["opencode", "opencode-go", "opencode-go-window"],
   "baseten-usage" => ["baseten"],
   "openrouter-usage" => ["openrouter"],
-  "cursor-usage" => ["cursor"]
+  "cursor-usage" => ["cursor"],
+  "openai-api-usage" => ["openai-api", "openai-billing"],
+  "anthropic-api-usage" => ["claude-api", "anthropic-api", "anthropic-billing"],
+  "fireworks-usage" => ["fireworks", "fireworks-billing"],
+  "fireworks-nexus-window" => ["nexus", "fireworks-nexus", "fireworks-nexus-window"]
 }.freeze
 
 # Cache order mirrors the extension's DRIVERS array; it breaks sort ties.
@@ -86,7 +94,7 @@ RETIRED = {
 
 # "1.7/5H: 0%" and, at 100%, the extension substitutes a reset clock ("↻1:23p").
 # Spans can be fractional (copilot paces in workdays: "13.6/22.2W: 66.9%").
-WINDOW_RE = %r{(?:(\d[\d.]*)/)?(\d+(?:\.\d+)?)\s*([HDWM])\s*:\s*(\d[\d.]*%|↻\S+)}i.freeze
+WINDOW_RE = %r{(?:(\d[\d.]*)/)?(\d+(?:\.\d+)?)\s*([HDWM])\s*:\s*(<1%|\d[\d.]*%|↻\S+)}i.freeze
 
 BUCKETS = %w[5h 1d 7d 1m].freeze
 BUCKET_TITLES = { "5h" => "5H", "1d" => "1D", "7d" => "7D", "1m" => "1M" }.freeze
@@ -196,6 +204,7 @@ until args.empty?
   when "-p", "--provider" then opts[:provider] = args.shift
   when "-s", "--sort" then opts[:sort] = args.shift
   when "--stale" then opts[:stale] = Float(args.shift)
+  when "--idle-after" then opts[:idle_after] = Float(args.shift)
   when "--hide" then opts[:hide].concat(args.shift.to_s.split(","))
   when "--show" then opts[:show].concat(args.shift.to_s.split(","))
   else
@@ -220,6 +229,8 @@ opts[:reset] = true if opts[:reset].nil?
 opts[:sort] ||= config["sort"] if SORTS.include?(config["sort"])
 opts[:sort] ||= "usage"
 hide_inactive = [true, false].include?(config["hideInactive"]) ? config["hideInactive"] : true
+idle_after = opts[:idle_after] || (config["idleAfterHours"].is_a?(Numeric) ? config["idleAfterHours"].to_f : 48.0)
+idle = ->(row) { row[:age_seconds].nil? || (idle_after.positive? && row[:age_seconds] > idle_after * 3600) }
 
 unless SORTS.include?(opts[:sort])
   warn "pi-usage: unknown sort #{opts[:sort].inspect} (one of: #{SORTS.join(', ')})"
@@ -404,7 +415,7 @@ def windows(value)
       span: span.to_f,
       unit: unit.downcase,
       elapsed: elapsed&.to_f,
-      pct: limit ? 100.0 : shown.delete("%").to_f,
+      pct: limit ? 100.0 : (shown == "<1%" ? 0.5 : shown.delete("%").to_f),
       shown: limit ? nil : shown.delete("%"),
       at_limit: limit,
       limit_clock: limit ? shown.delete("↻") : nil
@@ -574,7 +585,7 @@ hidden = opts[:all] ? [] : rows.select do |row|
     !matches?(row[:key], opts[:show])
 end
 rows -= hidden
-inactive = hide_inactive && !opts[:inactive] && !opts[:all] ? rows.select { |row| row[:age_seconds].nil? } : []
+inactive = hide_inactive && !opts[:inactive] && !opts[:all] ? rows.select(&idle) : []
 rows -= inactive
 
 columns = BUCKETS.select { |bucket| rows.any? { |row| row[:cells][bucket].any? } }
@@ -681,7 +692,7 @@ unless hidden.empty?
 end
 unless inactive.empty?
   puts
-  puts paint("inactive: #{inactive.map { |row| row[:label] }.join(', ')} (idle: only polled while you were on that provider; --inactive to show)", "2", opts[:color])
+  puts paint("inactive: #{inactive.map { |row| row[:label] }.join(', ')} (idle: #{idle_after.positive? ? "no fetch in #{idle_after.to_i}h" : "never fetched"}, only polled while you were on that provider; --inactive to show)", "2", opts[:color])
 end
 
 if opts[:verbose]
