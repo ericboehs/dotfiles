@@ -9,6 +9,7 @@
 
 require "date"
 require "json"
+require "time"
 
 HELP = <<~TEXT
   pi-usage — list provider usage from pi's shared usage cache
@@ -18,6 +19,8 @@ HELP = <<~TEXT
   After 4s, ↻ marks old results. Outstanding requests finish in the background.
 
   Usage: pi-usage [options]
+        --grid           Show the original provider table instead of bars
+        --risk           Only yellow/red windows, plus a spend summary
         --cached         Instant cache only (PI_USAGE_CACHED=1 forces this)
         --refresh        Ignore freshness; wait up to 60s for every provider
     -v, --verbose        Show each provider's full detail block
@@ -33,8 +36,8 @@ HELP = <<~TEXT
                          (default 48; 0 = only providers never fetched)
         --all            Ignore the config's hide list and show inactive ones
         --no-pace        Drop the pace arrows
-        --no-age         Drop the AGE column
-        --no-reset       Drop the second line of per-window resets
+        --no-age         Hide stale ages (AGE column in --grid)
+        --no-reset       Hide reset times
         --config         Print the config file path and exit
         --path           Print the cache file path and exit
         --no-color       Disable ANSI color
@@ -45,14 +48,10 @@ HELP = <<~TEXT
     { "hide": ["baseten"], "sort": "usage", "hideInactive": true, "idleAfterHours": 48,
       "pacing": true, "age": true, "reset": true, "color": true }
 
-  Each window chip lands in the column for its length (5h, 1d, 7d, or the
-  monthly cycle); a provider with several windows fills several columns, and a
-  column appears only when something has data for it. Dollar budgets that are
-  not windows (Baseten, Cursor, Ollama, OpenRouter, OpenAI API,
-  Claude API, Fireworks) get the SPEND column.
-  The second line under each cell is that window's own reset, so a plan with a
-  5h and a 7d cap shows both. PACE rides in the cell: ↓ means you are ahead of
-  pace (more used than time spent — slow down), ↑ means behind (you can speed
+  █ shows usage, ▒ elapsed time, and │ now (┃ inside the fill). SPEND bars
+  compare against a budget if available, otherwise the largest monthly spend.
+  In --grid each window gets a column by length and a second line for resets.
+  ↓ means ahead of pace (more used than time spent — slow down), ↑ behind (speed
   up). The figure is percentage points: usage percent minus the percent of the
   window that has elapsed, so 28% with 14% elapsed reads ↓14. A cell is
   green when there is nothing to do, yellow when either the fill or the pace
@@ -182,10 +181,12 @@ until args.empty?
   end
   case arg
   when "-h", "--help" then puts HELP
-                        exit 0
+                           exit 0
   when "-v", "--verbose" then opts[:verbose] = true
   when "-j", "--json" then opts[:json] = true
   when "--all" then opts[:all] = true
+  when "--grid" then opts[:grid] = true
+  when "--risk" then opts[:risk] = true
   when "--cached" then opts[:cached] = true
   when "--refresh" then opts[:refresh] = true
   when "--inactive" then opts[:inactive] = true
@@ -198,9 +199,9 @@ until args.empty?
   when "--reset" then opts[:reset] = true
   when "--no-color" then opts[:color] = false
   when "--config" then puts config_path
-                     exit 0
+                       exit 0
   when "--path" then puts CACHE_FILE
-                      exit 0
+                     exit 0
   when "-p", "--provider" then opts[:provider] = args.shift
   when "-s", "--sort" then opts[:sort] = args.shift
   when "--stale" then opts[:stale] = Float(args.shift)
@@ -213,13 +214,17 @@ until args.empty?
   end
 end
 
+if opts[:grid] && opts[:risk]
+  warn "pi-usage: --grid and --risk conflict"
+  exit 2
+end
 if opts[:cached] && opts[:refresh]
   warn "pi-usage: --cached and --refresh conflict"
   exit 2
 end
 config = load_config
 opts[:color] = config["color"] if opts[:color].nil? && [true, false].include?(config["color"])
-opts[:color] = $stdout.tty? && !ENV["NO_COLOR"] if opts[:color].nil?
+opts[:color] = opts[:color] != false && $stdout.tty? && !ENV["NO_COLOR"]
 opts[:pacing] = config["pacing"] if opts[:pacing].nil? && [true, false].include?(config["pacing"])
 opts[:pacing] = true if opts[:pacing].nil?
 opts[:age] = config["age"] if opts[:age].nil? && [true, false].include?(config["age"])
@@ -406,7 +411,7 @@ def reset_label(entry)
 end
 
 # Compact rendering of "<elapsed>/<span>: <pct>%" windows.
-def windows(value)
+def windows(value, deduplicate: true)
   return [] unless value.is_a?(String)
 
   parts = value.scan(WINDOW_RE).map do |elapsed, span, unit, shown|
@@ -422,7 +427,7 @@ def windows(value)
     }
   end
   # The cerebras driver concatenates the same window twice; drop the repeats.
-  parts.chunk_while { |a, b| a == b }.map(&:first)
+  deduplicate ? parts.chunk_while { |a, b| a == b }.map(&:first) : parts
 end
 
 # Which column a window belongs in. Workdays ("22.2W") only ever describe a
@@ -512,9 +517,83 @@ def matches?(key, names)
   end
 end
 
+# Prefer exact per-window clocks. The chip rounds elapsed time and may be
+# hours old; only workday meters need its non-calendar pacing instead.
+def bar_reset(entry, win, index, count)
+  details = entry["windows"]
+  detail = details[index] if details.is_a?(Array)
+  token = detail["resets_at"] if detail.is_a?(Hash)
+  lines = entry["commandText"].to_s.lines.grep(/resets?\s+/i)
+  line = if lines.length == count
+           lines[index]
+         elsif win[:shown]
+           lines.find { |l| l.match?(/(?<![\d.])#{Regexp.escape(win[:shown])}%/) }
+         end
+  token ||= line&.split(/resets?\s+/i, 2)&.last&.strip
+  if count == 1 && !token
+    ms = entry["resetMs"]
+    return Time.at(ms / 1000.0) if ms.is_a?(Numeric) && ms.positive?
+
+    token = entry["resetDate"]
+  end
+  token ||= win[:limit_clock]
+  return parsed_resets(entry) if !token && count == 1
+  return nil unless token.is_a?(String)
+  return Date.iso8601(token).to_time if token.match?(/\A\d{4}-\d\d-\d\d\z/)
+  return Time.iso8601(token).localtime if token.match?(/\A\d{4}-\d\d-\d\dT/)
+
+  parse_clock_token(token)
+rescue ArgumentError
+  nil
+end
+
+def elapsed_pct(win, at, now)
+  return unless at && win[:span].positive?
+  return win[:elapsed] && 100 * win[:elapsed] / win[:span] if win[:unit] == "w"
+
+  duration = case win[:unit]
+             when "h" then win[:span] * 3600
+             when "d" then win[:span] * 86_400
+             when "m" then (at.to_date - (at.to_date << win[:span].to_i)).to_i * 86_400
+             end
+  (100 - 100 * (at.to_f - now) / duration).clamp(0, 100) if duration.positive?
+end
+
+def bar_windows(entry, key, now)
+  wins = windows(entry["value"], deduplicate: key == "cerebras-window")
+  wins.each_with_index.map do |win, index|
+    at = bar_reset(entry, win, index, wins.length)
+    elapsed = elapsed_pct(win, at, now)
+    delta = elapsed ? win[:pct] - elapsed : pace_delta(win)
+    win.merge(bucket: bucket_of(win), elapsed_pct: elapsed, delta: delta,
+              reset: at && format_reset(at).sub(/m\z/, ""), level: [pct_level(win[:pct]), pace_level(delta)].max)
+  end
+end
+
+# The session and all-models week are shared. Only the last weekly meter
+# is scoped; two family keys can contain the very same cached snapshot.
+def family_windows(wins, variants, now)
+  weekly = wins.select { |w| w[:bucket] == "7d" }
+  return wins if variants.empty? || weekly.empty?
+
+  scoped = {}
+  variants.each do |key, entry|
+    meters = bar_windows(entry, key, now).select { |w| w[:bucket] == "7d" }
+    next unless meters.length == weekly.length
+
+    (scoped[meters.last] ||= []) << key.split(":", 2).last
+  end
+  return wins if scoped.empty?
+
+  wins.delete_at(wins.rindex(weekly.last))
+  weekly.first[:note] = "all" if weekly.length > 1
+  wins + scoped.map { |meter, families| meter.merge(note: families.join("/")) }
+end
+
 # Model-variant keys (claude-window:opus, claude-window:sonnet: the chip shows
 # the weekly meter of the family in use) are one provider. Fold them into the
 # base key, the freshest entry winning, as the extension's own readers do.
+claude_variants = cache.select { |key, entry| key.start_with?("claude-window:") && entry.is_a?(Hash) }
 cache.keys.grep(/:/).each do |key|
   base = key.split(":", 2).first
   entry = cache.delete(key)
@@ -538,20 +617,22 @@ rows = sorted.map do |key|
   entry = cache[key].is_a?(Hash) ? cache[key] : {}
   fetched_ms = entry["fetchedAt"]
   age = fetched_ms.is_a?(Numeric) && fetched_ms.positive? ? now - (fetched_ms / 1000.0) : nil
-  wins = windows(entry["value"])
   text = (entry["value"] || "—").to_s
   row_reset = reset_label(entry)
-  paced = wins.filter_map { |w| (delta = pace_delta(w)) && w.merge(delta: delta) }
-
-  cells = Hash.new { |hash, bucket| hash[bucket] = [] }
-  wins.each do |win|
-    cells[bucket_of(win)] << {
-      shown: win[:shown],
-      pct: win[:pct],
-      delta: pace_delta(win),
-      reset: window_reset(win, entry, row_reset, wins.length == 1)
-    }
+  if opts[:grid]
+    wins = windows(text)
+    wins.each do |win|
+      win[:bucket] = bucket_of(win)
+      win[:delta] = pace_delta(win)
+      win[:reset] = window_reset(win, entry, row_reset, wins.length == 1)
+    end
+  else
+    wins = bar_windows(entry, key, now)
+    wins = family_windows(wins, claude_variants, now) if key == "claude-window"
   end
+  paced = wins.select { |win| win[:delta] }
+  cells = wins.group_by { |win| win[:bucket] }
+  cells.default = []
 
   {
     key: key,
@@ -588,9 +669,6 @@ rows -= hidden
 inactive = hide_inactive && !opts[:inactive] && !opts[:all] ? rows.select(&idle) : []
 rows -= inactive
 
-columns = BUCKETS.select { |bucket| rows.any? { |row| row[:cells][bucket].any? } }
-columns << SPEND if rows.any? { |row| row[:spend] }
-
 # A cell is its parts, so the percentage and the pace arrow can carry different
 # colors while the column still measures the plain text.
 def build_cell(entries, pacing)
@@ -620,24 +698,164 @@ end
 
 EMPTY_CELL = { plain: "·", parts: [["·", "2"]] }.freeze
 
-rows.each do |row|
-  row[:rendered] = {}
-  columns.each do |column|
-    row[:rendered][column] =
-      if column == SPEND
-        { cell: row[:spend] ? { plain: row[:spend], parts: [[row[:spend], "0"]] } : EMPTY_CELL,
-          resets: row[:spend] && row[:reset] != "—" ? [row[:reset]] : [] }
-      elsif row[:cells][column].any?
-        entries = row[:cells][column].sort_by { |entry| entry[:pct] }
-        { cell: build_cell(entries, opts[:pacing]),
-          resets: entries.map { |entry| entry[:reset] }.compact.uniq - ["—"] }
-      else
-        { cell: EMPTY_CELL, resets: [] }
-      end
+def print_grid(rows, opts)
+  columns = BUCKETS.select { |bucket| rows.any? { |row| row[:cells][bucket].any? } }
+  columns << SPEND if rows.any? { |row| row[:spend] }
+  rows.each do |row|
+    row[:rendered] = {}
+    columns.each do |column|
+      row[:rendered][column] =
+        if column == SPEND
+          { cell: row[:spend] ? { plain: row[:spend], parts: [[row[:spend], "0"]] } : EMPTY_CELL,
+            resets: row[:spend] && row[:reset] != "—" ? [row[:reset]] : [] }
+        elsif row[:cells][column].any?
+          entries = row[:cells][column].sort_by { |entry| entry[:pct] }
+          { cell: build_cell(entries, opts[:pacing]),
+            resets: entries.map { |entry| entry[:reset] }.compact.uniq - ["—"] }
+        else
+          { cell: EMPTY_CELL, resets: [] }
+        end
+    end
+  end
+
+  titles = columns.map { |column| column == SPEND ? "SPEND" : BUCKET_TITLES[column] }
+  widths = [rows.map { |r| r[:label].length }.max || 0, "PROVIDER".length].max
+  col_widths = columns.each_with_index.map do |column, index|
+    cells = rows.map { |row| row[:rendered][column][:cell][:plain].length }
+    resets = opts[:reset] ? rows.flat_map { |row| row[:rendered][column][:resets] }.map(&:length) : []
+    [cells.max || 0, resets.max || 0, titles[index].length].max
+  end
+  age_width = [rows.map { |r| r[:age][:text].length }.max || 0, "AGE".length].max
+
+  header = ["PROVIDER".ljust(widths)]
+  header.concat(titles.each_with_index.map { |title, index| title.ljust(col_widths[index]) })
+  header << "AGE".ljust(age_width) if opts[:age]
+  puts header.map { |cell| paint(cell, "1", opts[:color]) }.join("  ").rstrip
+  puts paint("-" * (header.sum(&:length) + (2 * (header.length - 1))), "2", opts[:color])
+
+  rows.each do |row|
+    cells = [paint(row[:label].ljust(widths), "1", opts[:color])]
+    columns.each_with_index do |column, index|
+      rendered = row[:rendered][column]
+      painted = rendered[:cell][:parts].map { |text, color| paint(text, color, opts[:color]) }.join
+      cells << painted + (" " * (col_widths[index] - rendered[:cell][:plain].length))
+    end
+    cells << paint(row[:age][:text], row[:age][:color], opts[:color]) if opts[:age]
+    puts cells.join("  ").rstrip
+
+    next unless opts[:reset]
+
+    # Second line: each window's own reset, so multi-window plans show both.
+    resets = columns.each_with_index.map do |column, index|
+      rendered = row[:rendered][column]
+      next " " * col_widths[index] if rendered[:resets].empty?
+
+      paint(rendered[:resets].join(" · ").ljust(col_widths[index]), "2", opts[:color])
+    end
+    next if columns.none? { |column| row[:rendered][column][:resets].any? }
+
+    puts ([" " * widths] + resets + ["" ]).join("  ").rstrip
   end
 end
 
-titles = columns.map { |column| column == SPEND ? "SPEND" : BUCKET_TITLES[column] }
+BAR_WIDTH = 20
+
+def bar(pct, elapsed, color, enabled)
+  fill = (BAR_WIDTH * pct / 100.0).round.clamp(0, BAR_WIDTH)
+  tick = (BAR_WIDTH * elapsed.to_f / 100).round.clamp(0, BAR_WIDTH)
+  (1..BAR_WIDTH).map do |i|
+    if i == tick
+      paint(i <= fill ? "┃" : "│", "97", enabled)
+    elsif i <= fill
+      paint("█", color, enabled)
+    else
+      paint(i < tick ? "▒" : "░", "2", enabled)
+    end
+  end.join
+end
+
+def stale_suffix(row, opts)
+  return "" unless opts[:age] && row[:age][:color] == "31"
+
+  "  (#{row[:age][:text]} old)"
+end
+
+def print_window(row, win, first, opts)
+  enabled = opts[:color]
+  color = LEVEL_COLORS[win[:level]]
+  label = first ? row[:label] : ""
+  line = paint(label[0, 10].ljust(11), "1", enabled) + win[:bucket].ljust(4)
+  line << bar(win[:pct], win[:elapsed_pct], color, enabled)
+  pct = win[:pct].positive? && win[:pct] < 1 ? "<1%" : "#{win[:pct].round}%"
+  line << paint(pct.rjust(6), color, enabled)
+  delta = win[:delta]
+  pace = opts[:pacing] && delta && delta.abs >= 0.5 ? pace_text(delta) : ""
+  line << paint(" #{pace.ljust(4)}", LEVEL_COLORS[pace_level(delta)], enabled)
+  reset = win[:reset] if opts[:reset]
+  old = first ? stale_suffix(row, opts) : ""
+  # 15 label columns, the bar, 6 percent columns, 5 pace and a space.
+  available = 80 - (15 + BAR_WIDTH + 6 + 5 + 1) - old.length
+  available -= reset.length + 3 if reset
+  note = win[:note].to_s[0, available]
+  tail = [note, reset].compact.reject(&:empty?).join(" · ")
+  line << paint(" #{tail}", "2", enabled) unless tail.empty?
+  puts (line + paint(old, "31", enabled)).rstrip
+end
+
+def print_spend(spend, total, opts)
+  enabled = opts[:color]
+  max = [spend.map { |r| r[:amount].to_f }.max, 0.01].max
+  puts paint("SPEND", "1", enabled) + paint("  this month", "2", enabled) + paint(total.rjust(27), "36", enabled)
+  spend.each do |row|
+    line = paint(row[:label][0, 14].ljust(15), "1", enabled)
+    old = stale_suffix(row, opts)
+    if row[:amount]
+      limit = row[:limit]
+      line << bar(100 * row[:amount] / (limit || max), nil, "36", enabled)
+      line << paint(format("$%.2f", row[:amount]).rjust(9), "36", enabled)
+      tail = [limit && format("of $%g", limit)]
+      tail << row[:reset].sub(/m\z/, "") if opts[:reset] && row[:reset] != "—"
+      line << paint("  #{tail.compact.join(' · ')}", "2", enabled) if tail.any?
+    else
+      line << row[:spend][0, 65 - old.length]
+    end
+    puts line + paint(old, "31", enabled)
+  end
+end
+
+def print_bars(rows, opts)
+  spend = rows.select { |row| row[:spend] }
+  spend.each do |row|
+    match = row[:spend].match(/\$([\d,.]+)(?:\s*(?:\/|of)\s*\$([\d,.]+))?/)
+    next unless match
+
+    row[:amount] = match[1].delete(",").to_f
+    limit = match[2].to_s.delete(",").to_f
+    row[:limit] = limit if limit.positive?
+  end
+  total = format("$%.2f", spend.sum { |row| row[:amount].to_f })
+  count = shown = 0
+  rows.each do |row|
+    wins = BUCKETS.flat_map { |bucket| row[:cells][bucket] }
+    count += wins.length
+    wins.reject! { |win| win[:level].zero? } if opts[:risk]
+    shown += wins.length
+    wins.each_with_index { |win, i| print_window(row, win, i.zero?, opts) }
+  end
+  if opts[:risk]
+    puts if shown.positive?
+    summary = shown.zero? ? "all on pace" : "#{count - shown} more windows on pace · spend #{total} this month (pi-usage for all)"
+    puts paint(summary, "2", opts[:color])
+  elsif spend.any?
+    puts if shown.positive?
+    if opts[:sort] == "usage"
+      spend.sort_by! { |row| -row[:amount].to_f }
+      spend.reverse! if opts[:reverse]
+    end
+    print_spend(spend, total, opts)
+  end
+end
+
 rows.each do |row|
   key = row[:key]
   next unless %w[pending skipped failed cooldown].include?(states[key])
@@ -648,43 +866,7 @@ rows.each do |row|
 
   row[:label] = "↻#{row[:label]}"
 end
-widths = [rows.map { |r| r[:label].length }.max || 0, "PROVIDER".length].max
-col_widths = columns.each_with_index.map do |column, index|
-  cells = rows.map { |row| row[:rendered][column][:cell][:plain].length }
-  resets = opts[:reset] ? rows.flat_map { |row| row[:rendered][column][:resets] }.map(&:length) : []
-  [cells.max || 0, resets.max || 0, titles[index].length].max
-end
-age_width = [rows.map { |r| r[:age][:text].length }.max || 0, "AGE".length].max
-
-header = ["PROVIDER".ljust(widths)]
-header.concat(titles.each_with_index.map { |title, index| title.ljust(col_widths[index]) })
-header << "AGE".ljust(age_width) if opts[:age]
-puts header.map { |cell| paint(cell, "1", opts[:color]) }.join("  ").rstrip
-puts paint("-" * (header.sum(&:length) + (2 * (header.length - 1))), "2", opts[:color])
-
-rows.each do |row|
-  cells = [paint(row[:label].ljust(widths), "1", opts[:color])]
-  columns.each_with_index do |column, index|
-    rendered = row[:rendered][column]
-    painted = rendered[:cell][:parts].map { |text, color| paint(text, color, opts[:color]) }.join
-    cells << painted + (" " * (col_widths[index] - rendered[:cell][:plain].length))
-  end
-  cells << paint(row[:age][:text], row[:age][:color], opts[:color]) if opts[:age]
-  puts cells.join("  ").rstrip
-
-  next unless opts[:reset]
-
-  # Second line: each window's own reset, so multi-window plans show both.
-  resets = columns.each_with_index.map do |column, index|
-    rendered = row[:rendered][column]
-    next " " * col_widths[index] if rendered[:resets].empty?
-
-    paint(rendered[:resets].join(" · ").ljust(col_widths[index]), "2", opts[:color])
-  end
-  next if columns.none? { |column| row[:rendered][column][:resets].any? }
-
-  puts ([" " * widths] + resets + ["" ]).join("  ").rstrip
-end
+opts[:grid] ? print_grid(rows, opts) : print_bars(rows, opts)
 
 unless hidden.empty?
   puts

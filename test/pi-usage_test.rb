@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 require 'json'
 require 'tmpdir'
+require 'time'
 require 'open3'
 require 'minitest/autorun'
 
@@ -27,6 +28,108 @@ class UsageTest < Minitest::Test
 
   def usage(*args)
     Open3.capture3(@env, RbConfig.ruby, File.expand_path('../bin/pi-usage', __dir__), *args)
+  end
+
+  def fixture(cache, *args)
+    File.write("#{@dir}/usage-cache.json", JSON.generate(cache))
+    out, err, status = usage('--cached', *args)
+    assert status.success?, err
+    out
+  end
+
+  def entry(value, **fields)
+    { value: value, fetchedAt: Time.now.to_i * 1000 }.merge(fields)
+  end
+
+  def test_grid_snapshot_from_origin_master
+    @cache['codex-window'] = entry('1/5H: 10% 2/7D: 60%')
+    assert_equal <<~GRID, fixture(@cache, '--grid', '--no-reset')
+      PROVIDER  5H       7D       SPEND  AGE
+      --------------------------------------
+      openai    10% ↑10  60% ↓31  ·      0s
+      baseten   ·        ·        $5     1h
+    GRID
+  end
+
+  def test_window_bars
+    reset = (Time.now + 9000).to_i * 1000 # half of a five-hour window left
+    out = fixture({
+      'codex-window' => entry('5H: 20%', resetMs: reset),
+      'grok-window' => entry('5H: 60%', resetMs: reset),
+      'opencode-go-window' => entry('5H: 0%', resetMs: reset),
+      'copilot-window' => entry('5H: 100%', resetMs: reset),
+      'claude-window' => entry('5H: 25%')
+    })
+    assert_match(/openai +5h  ████▒▒▒▒▒│░{10} +20% ↑30/, out)
+    assert_match(/xai +5h  █{9}┃██░{8} +60% ↓10/, out)
+    assert_match(/opencode +5h  ▒{9}│░{10} +0% ↑50/, out)
+    assert_match(/github +5h  █{9}┃█{10} +100% ↓50/, out)
+    assert_match(/anthropic +5h  █{5}░{15} +25%$/, out)
+  end
+
+  def test_nexus_iso_resets_and_sub_percent
+    session = (Time.now + 9000).utc.iso8601
+    monthly = (Time.now + 15 * 86_400).utc.iso8601
+    out = fixture({ 'fireworks-nexus-window' => entry('5H: <1% 1M: <1%',
+      commandText: "Session: <1% · resets #{session}\nMonthly: <1% · resets #{monthly}") })
+    assert_match(/nexus +5h  ▒{9}│░{10} +<1%/, out)
+    assert_match(/^ +1m  ▒+│░+ +<1%/, out)
+    assert_equal 2, out.lines.size
+  end
+
+  def test_risk_keeps_only_yellow_and_red
+    @cache['codex-window'] = entry('5H: 0% 7D: 60%')
+    @cache['grok-window'] = entry('7D: 95%')
+    @cache['claude-window'] = entry('5H: 10%')
+    out = fixture(@cache, '--risk')
+    assert_match(/openai +7d .*60%/, out)
+    assert_match(/xai +7d .*95%/, out)
+    refute_match(/5h|anthropic|baseten|SPEND/, out)
+    assert_includes out, '2 more windows on pace · spend $5.00 this month (pi-usage for all)'
+    assert_equal "all on pace\n", fixture(@cache, '--risk', '-p', 'claude-window')
+  end
+
+  def test_risk_uses_structured_clock_over_rounded_chip_pace
+    at = (Time.now + 4 * 3600).utc.iso8601
+    cache = { 'codex-window' => entry('4/5H: 30%', windows: [{ resets_at: at }],
+                                      fetchedAt: (Time.now.to_i - 36_000) * 1000) }
+    out = fixture(cache, '--risk')
+    assert_match(/openai +5h  ███┃██░{14} +30% ↓10 .*\(10h old\)/, out)
+    assert_includes out, '0 more windows on pace'
+    out = fixture(cache, '--no-age', '--no-pace', '--no-reset')
+    assert_match(/30%\n\z/, out)
+  end
+
+  def test_spend_bars_and_stale_age
+    @cache['openai-api-usage'] = entry('$10.00')
+    @cache['cursor-usage'] = entry('$10 / $200 (5%)', resetDate: '2030-01-02')
+    out = fixture(@cache)
+    assert_match(/SPEND  this month +\$25.00/, out)
+    assert_match(/openai-api +█{20} +\$10.00/, out)
+    assert_match(/baseten +█{10}░{10} +\$5.00  \(1h old\)/, out)
+    assert_match(/cursor +█░{19} +\$10.00  of \$200 · Jan 2/, out)
+  end
+
+  def test_claude_families_and_width
+    at = (Time.now + 86_400).utc.iso8601
+    cache = %w[opus sonnet very-long-family-name-that-would-overflow].each_with_index.to_h do |name, i|
+      ["claude-window:#{name}", entry("5H: 10% 7D: #{i}%", windows: [{}, { resets_at: at }])]
+    end
+    out = fixture(cache)
+    assert_equal 1, out.scan('anthropic').size
+    assert_equal 1, out.scan('5h').size
+    assert_includes out, 'opus · '
+    assert_includes out, 'sonnet · '
+    assert_operator out.lines(chomp: true).map(&:size).max, :<=, 80
+  end
+
+  def test_no_color_overrides_config
+    File.write(@env['PI_USAGE_CONFIG'], JSON.generate(color: true))
+    @env['NO_COLOR'] = '1'
+    @cache['codex-window'] = entry('5H: 60%')
+    out = fixture(@cache)
+    assert_includes out, '█'
+    refute_includes out, "\e["
   end
 
   def test_cached
