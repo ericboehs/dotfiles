@@ -158,13 +158,13 @@ def test_vivid_pace_colours_and_a_thin_now_line
     'opencode-go-window' => entry('5H: 10%', resetMs: reset)
   }))
   out = tty_usage('--cached')
-  lime = '38;2;132;204;22'
-  red = '38;2;239;68;68'
-  green = '38;2;34;197;94'
+  lime = '38;2;128;168;52'
+  red = '38;2;208;74;74'
+  green = '38;2;63;160;99'
   assert_includes out.lines.find { |l| l.include?('openai') }, "\e[#{lime}m█"
   assert_includes out.lines.find { |l| l.include?('xai') }, "\e[#{red}m█"
   assert_includes out.lines.find { |l| l.include?('opencode') }, "\e[#{green}m█"
-  assert_includes out, "\e[39;48;2;239;68;68m▕", 'now inside the fill sits on the fill colour'
+  assert_includes out, "\e[39;48;2;208;74;74m▕", 'now inside the fill sits on the fill colour'
   assert_includes out, "\e[39;48;5;245m▕", 'now past the fill sits on the elapsed grey'
   assert_includes out, "\e[38;5;245m█"
   refute_match(/[│┃▒]/, out)
@@ -172,7 +172,7 @@ def test_vivid_pace_colours_and_a_thin_now_line
   assert_includes grid, "\e[#{lime}m85%"
   assert_includes grid, "\e[#{red}m30%"
   @env['COLORTERM'] = nil
-  assert_includes tty_usage('--cached'), "\e[38;5;196m█"
+  assert_includes tty_usage('--cached'), "\e[38;5;167m█"
 end
 
   def test_cached

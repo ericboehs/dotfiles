@@ -285,8 +285,8 @@ LEVEL_COLORS = %w[32 33 31].freeze
 # little ahead, ahead, far ahead or used up. 24-bit when the terminal says so,
 # else the nearest xterm-256 colours. The three LEVEL_COLORS steps still drive
 # --risk and the inactive/age labels.
-SHADES = [[34, 197, 94], [132, 204, 22], [234, 179, 8], [249, 115, 22], [239, 68, 68]].freeze
-SHADES_256 = [41, 112, 178, 208, 196].freeze
+SHADES = [[63, 160, 99], [128, 168, 52], [201, 160, 40], [214, 118, 52], [208, 74, 74]].freeze
+SHADES_256 = [71, 107, 178, 172, 167].freeze
 TRUECOLOR = ENV["COLORTERM"].to_s.match?(/truecolor|24bit/i)
 
 def shade_index(pct, delta)
