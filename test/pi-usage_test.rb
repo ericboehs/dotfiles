@@ -37,6 +37,21 @@ class UsageTest < Minitest::Test
     out
   end
 
+  # Colour needs a terminal: run it on a pseudo-TTY and read everything it prints.
+  def tty_usage(*args)
+    require 'pty'
+    out = +''
+    PTY.spawn(@env, RbConfig.ruby, File.expand_path('../bin/pi-usage', __dir__), *args) do |r, _w, pid|
+      begin
+        r.each_char { |c| out << c }
+      rescue Errno::EIO
+        nil
+      end
+      Process.wait(pid)
+    end
+    out
+  end
+
   def entry(value, **fields)
     { value: value, fetchedAt: Time.now.to_i * 1000 }.merge(fields)
   end
@@ -130,6 +145,24 @@ class UsageTest < Minitest::Test
     out = fixture(@cache)
     assert_includes out, '█'
     refute_includes out, "\e["
+  end
+
+  def test_colour_follows_pace_and_now_is_a_solid_cell
+    File.write(@env['PI_USAGE_CONFIG'], JSON.generate(color: true))
+    reset = (Time.now + 1800).to_i * 1000 # 90% of a five-hour window gone
+    soon = (Time.now + 16_200).to_i * 1000 # 10% gone
+    File.write("#{@dir}/usage-cache.json", JSON.generate({
+      'codex-window' => entry('5H: 85%', resetMs: reset),
+      'grok-window' => entry('5H: 30%', resetMs: soon)
+    }))
+    out = tty_usage('--cached')
+    full_but_on_pace = out.lines.find { |l| l.include?('openai') }
+    early_but_ahead = out.lines.find { |l| l.include?('xai') }
+    assert_includes full_but_on_pace, "\e[32m█"
+    refute_includes full_but_on_pace, "\e[31m"
+    assert_includes early_but_ahead, "\e[31m█"
+    assert_includes out, "\e[39m█"
+    refute_match(/[│┃]/, out)
   end
 
   def test_cached

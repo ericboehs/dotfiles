@@ -48,7 +48,9 @@ HELP = <<~TEXT
     { "hide": ["baseten"], "sort": "usage", "hideInactive": true, "idleAfterHours": 48,
       "pacing": true, "age": true, "reset": true, "color": true }
 
-  █ shows usage, ▒ elapsed time, and │ now (┃ inside the fill). SPEND bars
+  █ shows usage, ▒ elapsed time, and │ now (┃ inside the fill; a solid cell in
+  your text colour with colour on). Colour is pace: green on or behind it,
+  yellow ahead, red well ahead or used up. SPEND bars
   compare against a budget if available, otherwise the largest monthly spend.
   In --grid each window gets a column by length and a second line for resets.
   ↓ means ahead of pace (more used than time spent — slow down), ↑ behind (speed
@@ -559,6 +561,16 @@ def elapsed_pct(win, at, now)
   (100 - 100 * (at.to_f - now) / duration).clamp(0, 100) if duration.positive?
 end
 
+# A bar's colour is its pace, not how full it is (Eric): 88% with the window
+# nearly over is fine, 30% a day into a week is not. A used-up window is red,
+# and one with no clock to pace against falls back to how full it is.
+def bar_level(pct, delta)
+  return 2 if pct >= 100
+  return pct_level(pct) if delta.nil?
+
+  pace_level(delta)
+end
+
 def bar_windows(entry, key, now)
   wins = windows(entry["value"], deduplicate: key == "cerebras-window")
   wins.each_with_index.map do |win, index|
@@ -566,7 +578,7 @@ def bar_windows(entry, key, now)
     elapsed = elapsed_pct(win, at, now)
     delta = elapsed ? win[:pct] - elapsed : pace_delta(win)
     win.merge(bucket: bucket_of(win), elapsed_pct: elapsed, delta: delta,
-              reset: at && format_reset(at).sub(/m\z/, ""), level: [pct_level(win[:pct]), pace_level(delta)].max)
+              reset: at && format_reset(at).sub(/m\z/, ""), level: bar_level(win[:pct], delta))
   end
 end
 
@@ -766,7 +778,11 @@ def bar(pct, elapsed, color, enabled)
   (1..BAR_WIDTH).map do |i|
     if i == tick
       # ┃ only when usage is actually ahead of the clock, not when rounding lands both in one cell.
-      paint(i <= fill && pct > elapsed.to_f ? "┃" : "│", "97", enabled)
+      # With colour, now is a solid cell in the terminal's own text colour: a thin
+      # line leaves gaps beside it, and fixed white vanishes on a light theme.
+      next paint("█", "39", enabled) if enabled
+
+      i <= fill && pct > elapsed.to_f ? "┃" : "│"
     elsif i <= fill
       paint("█", color, enabled)
     else
