@@ -1140,6 +1140,48 @@ EOF
   fi
 }
 
+# --- 12. bin/rcargo: a gfew hold pinned to RCARGO_HOST=gfew refuses instead of silently
+#         redirecting a macOS-pinned run to coop (Linux) -----------------------------------------
+test_rcargo_hold_gfew() {
+  local work="$tmp/hold_gfew" rcargo="$here/../rcargo" out err st
+  mkdir -p "$work/home/.local/state/rcargo"
+  echo "$(($(date +%s) + 3600))" > "$work/home/.local/state/rcargo/hold-gfew"
+
+  out=$(HOME="$work/home" RCARGO_HOST=gfew "$rcargo" --hosts 2>"$work/err1")
+  st=$?
+  err=$(cat "$work/err1")
+  if [ "$st" -ne 0 ] && [ -z "$out" ] && printf '%s' "$err" | grep -q 'refusing'; then
+    pass "rcargo: gfew held + RCARGO_HOST=gfew refuses instead of silently using coop"
+  else
+    fail "rcargo: gfew held + RCARGO_HOST=gfew: expected a refusal, got exit=$st out=[$out] err=[$err]"
+  fi
+
+  out=$(HOME="$work/home" RCARGO_HOST=gfew RCARGO_HOLD_FALLBACK=1 "$rcargo" --hosts 2>"$work/err2")
+  st=$?
+  err=$(cat "$work/err2")
+  if [ "$st" -eq 0 ] && [ "$out" = coop ]; then
+    pass "rcargo: RCARGO_HOLD_FALLBACK=1 still falls back to coop"
+  else
+    fail "rcargo: RCARGO_HOLD_FALLBACK=1: expected coop, got exit=$st out=[$out] err=[$err]"
+  fi
+
+  out=$(HOME="$work/home" RCARGO_HOST=coop "$rcargo" --hosts 2>"$work/err3")
+  st=$?
+  if [ "$st" -eq 0 ] && [ "$out" = coop ]; then
+    pass "rcargo: a gfew hold with RCARGO_HOST=coop (not pinned to gfew) is unaffected"
+  else
+    fail "rcargo: RCARGO_HOST=coop during a gfew hold: expected coop, got exit=$st out=[$out]"
+  fi
+
+  out=$(HOME="$work/home" "$rcargo" --hosts 2>"$work/err4")
+  st=$?
+  if [ "$st" -eq 0 ] && [ "$out" = coop ]; then
+    pass "rcargo: an unpinned run during a gfew hold still just uses coop"
+  else
+    fail "rcargo: unpinned run during a gfew hold: expected coop, got exit=$st out=[$out]"
+  fi
+}
+
 echo "quoting (bin/rcargo, bin/rtest: two shell levels)"
 test_quoting
 echo "0-runs condition (bin/rtest: a normal failure must reach the failed-class rerun)"
@@ -1172,6 +1214,8 @@ echo "read_rbuild_include validation (bin/rbuild/remote.sh: a '..' path componen
 test_read_rbuild_include_validation
 echo "to_nextest (bin/rcargo: test -p runs as nextest only when every argument maps)"
 test_to_nextest
+echo "rcargo hold-gfew (bin/rcargo: RCARGO_HOST=gfew refuses during a hold instead of silently using coop)"
+test_rcargo_hold_gfew
 
 if [ "$fails" -eq 0 ]; then
   echo "all checks passed (${sh_under_test}: $("$sh_under_test" -c 'echo "$BASH_VERSION"'))"

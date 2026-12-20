@@ -18,7 +18,19 @@ remotes=(gfew coop)
 hold=$(cat ~/.local/state/rcargo/hold-gfew 2>/dev/null)
 if [ -n "$hold" ] && [ "$(date +%s)" -lt "$hold" ] 2>/dev/null; then
   remotes=(coop)
-  [ "${RCARGO_HOST:-}" = gfew ] && { export RCARGO_HOST=coop; echo "rcargo: gfew is on hold; using coop" >&2; }
+  if [ "${RCARGO_HOST:-}" = gfew ]; then
+    if [ "${RCARGO_HOLD_FALLBACK:-0}" = 1 ]; then
+      export RCARGO_HOST=coop
+      echo "rcargo: gfew is on hold; using coop (RCARGO_HOLD_FALLBACK=1)" >&2
+    else
+      # coop is Linux: a run pinned to gfew for its macOS keychain/host settings would silently
+      # land on the wrong OS and fail confusingly there instead of here. Refuse instead of guessing.
+      echo "rcargo: gfew is on hold (pinned RCARGO_HOST=gfew); refusing to silently redirect a" \
+        "macOS-pinned run to coop (Linux). Set RCARGO_HOST=coop yourself, or RCARGO_HOLD_FALLBACK=1" \
+        "to fall back automatically." >&2
+      exit 1
+    fi
+  fi
 fi
 if [[ $# == 1 && $1 == --hosts ]]; then
   printf '%s\n' "${remotes[@]}"
