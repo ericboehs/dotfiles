@@ -48,8 +48,8 @@ HELP = <<~TEXT
     { "hide": ["baseten"], "sort": "usage", "hideInactive": true, "idleAfterHours": 48,
       "pacing": true, "age": true, "reset": true, "color": true }
 
-  █ shows usage, ▒ elapsed time, and │ now (┃ inside the fill; with colour, a thin
-  line at the end of the elapsed time). Colour is pace on a vivid five-step scale:
+  █ shows usage and │ now; with colour the rest is a thin dim track and now sits
+  on it (or inside the fill). Without colour, ▒ marks elapsed time. Colour is pace:
   green well behind, lime about on pace, yellow, orange, red far ahead. SPEND bars
   compare against a budget if available, otherwise the largest monthly spend.
   In --grid each window gets a column by length and a second line for resets.
@@ -803,22 +803,20 @@ def bar(pct, elapsed, color, enabled)
   fill = (BAR_WIDTH * pct / 100.0).round.clamp(0, BAR_WIDTH)
   tick = (BAR_WIDTH * elapsed.to_f / 100).round.clamp(0, BAR_WIDTH)
   (1..BAR_WIDTH).map do |i|
-    if i == tick
-      # With colour, now is a thin line at the right edge of a cell painted like its
-      # neighbours (fill, else the elapsed grey), so the bar has no gap around it.
-      next paint("▕", "39;#{i <= fill ? shade_bg(color) : '48;5;245'}", enabled) if enabled
+    # With colour: the fill on a thin dim track, and now as a line, painted on the
+    # fill's own colour when it falls inside it, so neither leaves a gap.
+    if enabled
+      next paint("▕", "39;#{shade_bg(color)}", true) if i == tick && i <= fill
+      next paint("│", "1", true) if i == tick
+      next paint("█", color, true) if i <= fill
 
-      # ┃ only when usage is actually ahead of the clock, not when rounding lands both in one cell.
-
-      i <= fill && pct > elapsed.to_f ? "┃" : "│"
-    elsif i <= fill
-      paint("█", color, enabled)
-    else
-      # Elapsed is a solid mid grey with colour on: dim ▒ and ░ were two near-identical greys on light themes.
-      next paint("█", "38;5;245", enabled) if enabled && i < tick
-
-      paint(i < tick ? "▒" : "░", "2", enabled)
+      next paint("─", "2", true)
     end
+    # ┃ only when usage is actually ahead of the clock, not when rounding lands both in one cell.
+    next i <= fill && pct > elapsed.to_f ? "┃" : "│" if i == tick
+    next "█" if i <= fill
+
+    i < tick ? "▒" : "░"
   end.join
 end
 
