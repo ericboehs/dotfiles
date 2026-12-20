@@ -147,29 +147,33 @@ class UsageTest < Minitest::Test
     refute_includes out, "\e["
   end
 
-  def test_colour_follows_pace_and_now_is_a_solid_cell
-    File.write(@env['PI_USAGE_CONFIG'], JSON.generate(color: true))
-    reset = (Time.now + 1800).to_i * 1000 # 90% of a five-hour window gone
-    soon = (Time.now + 16_200).to_i * 1000 # 10% gone
-    File.write("#{@dir}/usage-cache.json", JSON.generate({
-      'codex-window' => entry('5H: 85%', resetMs: reset),
-      'grok-window' => entry('5H: 30%', resetMs: soon),
-      'opencode-go-window' => entry('5H: 10%', resetMs: reset)
-    }))
-    out = tty_usage('--cached')
-    full_but_on_pace = out.lines.find { |l| l.include?('openai') }
-    early_but_ahead = out.lines.find { |l| l.include?('xai') }
-    assert_includes full_but_on_pace, "\e[32m█"
-    refute_includes full_but_on_pace, "\e[31m"
-    assert_includes early_but_ahead, "\e[31m█"
-    assert_includes out, "\e[39m█"
-    refute_match(/[│┃]/, out)
-    assert_includes out, "\e[38;5;245m█"
-    refute_includes out, '▒'
-    grid = tty_usage('--cached', '--grid')
-    assert_match(/\e\[32m85%/, grid)
-    assert_match(/\e\[31m30%/, grid)
-  end
+def test_vivid_pace_colours_and_a_thin_now_line
+  File.write(@env['PI_USAGE_CONFIG'], JSON.generate(color: true))
+  @env['COLORTERM'] = 'truecolor'
+  reset = (Time.now + 1800).to_i * 1000 # 90% of a five-hour window gone
+  soon = (Time.now + 16_200).to_i * 1000 # 10% gone
+  File.write("#{@dir}/usage-cache.json", JSON.generate({
+    'codex-window' => entry('5H: 85%', resetMs: reset),
+    'grok-window' => entry('5H: 30%', resetMs: soon),
+    'opencode-go-window' => entry('5H: 10%', resetMs: reset)
+  }))
+  out = tty_usage('--cached')
+  lime = '38;2;132;204;22'
+  red = '38;2;239;68;68'
+  green = '38;2;34;197;94'
+  assert_includes out.lines.find { |l| l.include?('openai') }, "\e[#{lime}m█"
+  assert_includes out.lines.find { |l| l.include?('xai') }, "\e[#{red}m█"
+  assert_includes out.lines.find { |l| l.include?('opencode') }, "\e[#{green}m█"
+  assert_includes out, "\e[39;48;2;239;68;68m▕", 'now inside the fill sits on the fill colour'
+  assert_includes out, "\e[39;48;5;245m▕", 'now past the fill sits on the elapsed grey'
+  assert_includes out, "\e[38;5;245m█"
+  refute_match(/[│┃▒]/, out)
+  grid = tty_usage('--cached', '--grid')
+  assert_includes grid, "\e[#{lime}m85%"
+  assert_includes grid, "\e[#{red}m30%"
+  @env['COLORTERM'] = nil
+  assert_includes tty_usage('--cached'), "\e[38;5;196m█"
+end
 
   def test_cached
     refute_includes usage('--cached').first, '↻'
