@@ -14,12 +14,12 @@ HELP = <<~TEXT
   pi-usage — list provider usage from pi's shared usage cache
 
   Reads ~/.pi/agent/usage-cache.json (written by pi's provider-usage
-  extension). Refresh stale billing and OpenRouter rows first (also for JSON).
+  extension). Refresh stale rows first (also for JSON), Cerebras excepted.
   After 4s, ↻ marks old results. Outstanding requests finish in the background.
 
   Usage: pi-usage [options]
         --cached         Instant cache only (PI_USAGE_CACHED=1 forces this)
-        --refresh        Ignore freshness; wait up to 60s for supported providers
+        --refresh        Ignore freshness; wait up to 60s for every provider
     -v, --verbose        Show each provider's full detail block
     -p, --provider NAME  Only providers matching NAME (id, label, or alias)
     -s, --sort KEY       name | usage (default, least used first) | pace | age
@@ -630,7 +630,10 @@ titles = columns.map { |column| column == SPEND ? "SPEND" : BUCKET_TITLES[column
 rows.each do |row|
   key = row[:key]
   next unless %w[pending skipped failed cooldown].include?(states[key])
-  next unless initial[key].is_a?(Hash) && initial[key]["fetchedAt"] == row[:entry]["fetchedAt"]
+  # Compare with the freshest initial entry of the key or its model variants, as folded above.
+  before = initial.select { |k, v| (k == key || k.start_with?("#{key}:")) && v.is_a?(Hash) && v["fetchedAt"].is_a?(Numeric) }
+                 .map { |_, v| v["fetchedAt"] }.max
+  next unless before && before == row[:entry]["fetchedAt"]
 
   row[:label] = "↻#{row[:label]}"
 end

@@ -42,6 +42,21 @@ class UsageTest < Minitest::Test
     assert_includes usage('--refresh').first, '↻baseten'
   end
 
+  def test_marks_folded_claude_variant
+    @cache['claude-window:opus'] = { 'value' => '1/5H: 10%', 'fetchedAt' => Time.now.to_i * 1000 - 600_000 }
+    File.write("#{@dir}/usage-cache.json", JSON.generate(@cache))
+    File.write("#{@dir}/pi-usage-refresh", <<~'HELPER')
+      #!/usr/bin/env ruby
+      require 'json'
+      puts JSON.generate(version: 1, mode: 'stale', complete: true,
+                         drivers: { 'baseten-usage' => 'fresh', 'claude-window' => 'skipped' },
+                         reasons: { 'claude-window' => 'token-expiring' })
+    HELPER
+    out = usage.first
+    assert_includes out, '↻anthropic'
+    refute_includes out, '↻baseten'
+  end
+
   def test_json
     assert_equal @cache, JSON.parse(usage('--json').first)
     assert File.exist?("#{@dir}/called")
