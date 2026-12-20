@@ -48,8 +48,8 @@ HELP = <<~TEXT
     { "hide": ["baseten"], "sort": "usage", "hideInactive": true, "idleAfterHours": 48,
       "pacing": true, "age": true, "reset": true, "color": true }
 
-  █ shows usage and │ now; with colour the rest is a thin dim track and now sits
-  on it (or inside the fill). Without colour, ▒ marks elapsed time. Colour is pace:
+  █ shows usage and │ now; with colour the rest of the bar is blank and now marks
+  where the elapsed time ends (or inside the fill). Without colour, ▒ marks elapsed time. Colour is pace:
   green well behind, lime about on pace, yellow, orange, red far ahead. SPEND bars
   compare against a budget if available, otherwise the largest monthly spend.
   In --grid each window gets a column by length and a second line for resets.
@@ -803,14 +803,14 @@ def bar(pct, elapsed, color, enabled)
   fill = (BAR_WIDTH * pct / 100.0).round.clamp(0, BAR_WIDTH)
   tick = (BAR_WIDTH * elapsed.to_f / 100).round.clamp(0, BAR_WIDTH)
   (1..BAR_WIDTH).map do |i|
-    # With colour: the fill on a thin dim track, and now as a line, painted on the
+    # With colour: the fill alone (no track), and now as a line, painted on the
     # fill's own colour when it falls inside it, so neither leaves a gap.
     if enabled
       next paint("▕", "39;#{shade_bg(color)}", true) if i == tick && i <= fill
       next paint("│", "1", true) if i == tick
       next paint("█", color, true) if i <= fill
 
-      next paint("─", "2", true)
+      next " "
     end
     # ┃ only when usage is actually ahead of the clock, not when rounding lands both in one cell.
     next i <= fill && pct > elapsed.to_f ? "┃" : "│" if i == tick
