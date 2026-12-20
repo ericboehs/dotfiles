@@ -234,6 +234,35 @@ class UrlRouterTest < Minitest::Test
     end
   end
 
+  def test_open_on_remote_notification_survives_special_characters_in_the_reason
+    # A reason holding a control character, a quote, a backslash and `#{` (now
+    # reachable via `invalid URL: e.message` echoing the clicked URL) used to be
+    # interpolated straight into the AppleScript source (`msg.inspect`), which
+    # could break the generated script and lose the notification entirely. The
+    # fix passes the message as a plain argv item to a fixed, generic script
+    # instead, so nothing about its content can ever matter to the script text.
+    tricky_host = "-oProxyCommand=whoami\t\"quote\"\\backslash\#{injected}"
+    run_open_on_remote("https://example.com", {}, ["--host", tricky_host]) do |_out, err, st, log_dir|
+      refute st.success?
+      expected_reason = "refusing suspicious remote host #{tricky_host.inspect}"
+      assert_includes err, expected_reason
+
+      calls = logged_calls(log_dir)
+      osascript_call = calls.find { |c| c[:argv].include?("end run") }
+      refute_nil osascript_call, "osascript was not invoked"
+      assert_equal(
+        [
+          "-e", "on run argv",
+          "-e", 'display notification (item 1 of argv) with title "URL Router"',
+          "-e", "end run",
+          "#{expected_reason} \u2014 URL copied to clipboard."
+        ],
+        osascript_call[:argv],
+        "the tricky reason must only ever appear as a trailing argv item, never embedded in the -e script text"
+      )
+    end
+  end
+
   def test_open_on_remote_passes_url_only_over_stdin_with_keepalive_options
     run_open_on_remote("https://example.com/a?b=c&d=e") do |_out, _err, st, log_dir|
       assert st.success?
@@ -363,6 +392,48 @@ class UrlRouterTest < Minitest::Test
 
       assert st.success?, "expected the -S none retry to succeed: #{err}"
       assert_operator elapsed, :<, 25, "a child holding the pipe must not outlive the hard limit"
+    end
+  end
+
+  def test_open_on_remote_success_does_not_hang_on_a_lingering_grandchild
+    # The direct ssh child exits 0 almost immediately, but backgrounds a
+    # grandchild (standing in for a ProxyCommand helper) that inherits stdout/
+    # stderr and keeps them open well past that -- reading the pipes to EOF
+    # must not block the already-confirmed success forever.
+    hang_after_success_ssh = <<~'SH'
+      #!/bin/bash
+      n_file="$STUB_LOG_DIR/.n"
+      n=0
+      [ -f "$n_file" ] && n=$(cat "$n_file")
+      n=$((n + 1))
+      echo "$n" > "$n_file"
+      printf '%s\n' "$@" > "$STUB_LOG_DIR/argv.$n"
+      cat > "$STUB_LOG_DIR/stdin.$n"
+      ( sleep 60 ) &
+      disown 2>/dev/null || true
+      exit 0
+    SH
+
+    Dir.mktmpdir do |dir|
+      log_dir = File.join(dir, "log")
+      Dir.mkdir(log_dir)
+      env = {
+        "URL_ROUTER_REMOTE_HOST" => "work-mac",
+        "URL_ROUTER_REMOTE_TIMEOUT" => "0", # hard limit = timeout_s + 5 = 5s
+        "URL_ROUTER_SSH_BIN" => write_stub(dir, "ssh", hang_after_success_ssh),
+        "URL_ROUTER_PBCOPY_BIN" => stub_recorder(dir, "pbcopy"),
+        "URL_ROUTER_OSASCRIPT_BIN" => stub_recorder(dir, "osascript"),
+        "URL_ROUTER_OPEN_BIN" => stub_recorder(dir, "open"),
+        "URL_ROUTER_SOCK_DIR" => File.join(dir, "sock"),
+        "STUB_LOG_DIR" => log_dir
+      }
+
+      started = Time.now
+      _out, err, st = Open3.capture3(env, OPEN_ON_REMOTE, "https://example.com")
+      elapsed = Time.now - started
+
+      assert st.success?, "ssh really did succeed; a lingering grandchild must not turn that into a failure: #{err}"
+      assert_operator elapsed, :<, 15, "a grandchild holding the pipe must not hang the already-confirmed success path"
     end
   end
 

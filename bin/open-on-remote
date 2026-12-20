@@ -40,9 +40,16 @@ fail_with_fallback = lambda do |reason, url|
     nil
   end
   msg = "#{reason} — URL copied to clipboard."
+  # Pass the message as an argv string rather than interpolating it into the
+  # AppleScript source (`msg.inspect`): a reason holding `#{` or control
+  # characters (an echoed `invalid URL: e.message`, for example) would break
+  # the generated script and the notification would be lost entirely.
   system(
-    osascript_bin, "-e",
-    "display notification #{msg.inspect} with title \"URL Router\""
+    osascript_bin,
+    "-e", "on run argv",
+    "-e", 'display notification (item 1 of argv) with title "URL Router"',
+    "-e", "end run",
+    msg
   )
   warn "open-on-remote: #{reason}"
   exit 1
@@ -151,6 +158,7 @@ def run_with_hard_limit(cmd, stdin_payload, limit)
   err = +""
   status = nil
   timed_out = false
+  started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
   Open3.popen3(*cmd, pgroup: true) do |sin, sout, serr, wait_thr|
     sin.write(stdin_payload)
     sin.close
@@ -175,8 +183,23 @@ def run_with_hard_limit(cmd, stdin_payload, limit)
       wait_thr.join
       status = wait_thr.value
     end
-    out_t.join
-    err_t.join
+    # The ssh process itself exiting (even successfully) doesn't mean its pipes
+    # are closed: a grandchild (a ProxyCommand helper, say) can inherit stdout/
+    # stderr and keep them open past that, which would otherwise hang these
+    # reader threads forever even on the success path. Bound the join to what's
+    # left of the hard limit, then kill the whole group if that's not enough.
+    remaining = limit - (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started)
+    remaining = 0 if remaining.negative?
+    unless out_t.join(remaining) && err_t.join(remaining)
+      pid = wait_thr.pid
+      begin
+        Process.kill("KILL", -pid)
+      rescue StandardError
+        nil
+      end
+      out_t.join
+      err_t.join
+    end
   end
   [status, out, err, timed_out]
 end
