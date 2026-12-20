@@ -443,4 +443,53 @@ class SysWatchdogTest < Minitest::Test
     state = status_runner.load_state
     refute_equal({ "items" => {}, "battery" => {} }, state)
   end
+
+  def test_tart_vm_is_allowlisted_for_ram_and_cpu
+    vm = { pid: 42_102, ppid: 1, pgid: 42_102, rss_gb: 15.0, pcpu: 300.0, etime_s: 20_000, etime: "05:33:20", user: "ericboehs",
+           cmd: "/System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine" }
+    vm[:cmd_display] = vm[:cmd]
+    cols = { processes: -> { [vm] }, swap_gb: -> { 0.0 }, battery: -> { nil }, wals: -> { [] } }
+    make_runner(now: 1000, collectors: cols).run
+    res = make_runner(now: 1060, collectors: cols).run
+    assert_empty res[:anomalies]
+    assert_empty @sent
+  end
+
+  def test_parse_thermal_level
+    assert_equal 2, SysWatchdog.parse_thermal_level("com.apple.system.thermalpressurelevel 2\n")
+    assert_nil SysWatchdog.parse_thermal_level("")
+    assert_equal "heavy", SysWatchdog.thermal_name(2)
+  end
+
+  def test_thermal_alerts_after_ten_minutes_heavy_and_resets_when_it_cools
+    level = 2
+    hot = { pid: 71_285, ppid: 1, pgid: 71_285, rss_gb: 2.0, pcpu: 120.0, etime_s: 60, etime: "01:00", user: "ericboehs", cmd: "/x/WebContent" }
+    hot[:cmd_display] = hot[:cmd]
+    cols = { processes: -> { [hot] }, swap_gb: -> { 0.0 }, battery: -> { nil }, wals: -> { [] }, thermal: -> { level } }
+
+    (0..9).each { |i| make_runner(now: 1000 + (i * 60), collectors: cols).run }
+    assert_empty @sent, "9 minutes of heavy must not alert"
+
+    res = make_runner(now: 1600, collectors: cols).run
+    assert res[:anomalies].key?("thermal")
+    assert_equal 1, @sent.length
+    assert_match(/thermal pressure heavy for 10m/, @sent.last.to_s)
+    assert_match(/WebContent 120%/, @sent.last.to_s)
+
+    # A dip below heavy resets the timer; two clean ticks resolve the alert.
+    level = 1
+    make_runner(now: 1660, collectors: cols).run
+    make_runner(now: 1720, collectors: cols).run
+    assert_match(/resolved/i, @sent.last.to_s)
+
+    level = 2
+    res = make_runner(now: 1780, collectors: cols).run
+    refute res[:anomalies].key?("thermal"), "timer restarts after cooling down"
+  end
+
+  def test_thermal_unavailable_is_ignored
+    cols = { processes: -> { [] }, swap_gb: -> { 0.0 }, battery: -> { nil }, wals: -> { [] }, thermal: -> { nil } }
+    res = make_runner(now: 1000, collectors: cols).run
+    assert_empty res[:anomalies]
+  end
 end

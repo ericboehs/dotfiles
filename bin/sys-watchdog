@@ -40,6 +40,8 @@ module SysWatchdog
     launchd_sim
     qemu
     limactl
+    com.apple.Virtualization.VirtualMachine
+    tart
     colima
     Docker
     com.docker
@@ -445,6 +447,18 @@ module SysWatchdog
     }
   end
 
+  THERMAL_NAMES = %w[nominal moderate heavy trapping sleeping].freeze
+
+  # `notifyutil -g com.apple.system.thermalpressurelevel` -> "com.apple.system.thermalpressurelevel 2"
+  def self.parse_thermal_level(output)
+    m = output.to_s.match(/thermalpressurelevel\s+(\d+)/)
+    m && m[1].to_i
+  end
+
+  def self.thermal_name(level)
+    THERMAL_NAMES[level.to_i] || "level #{level}"
+  end
+
   class Runner
     attr_reader :config
 
@@ -486,6 +500,8 @@ module SysWatchdog
         deliver_deadline_s: (config[:deliver_deadline_s] || ENV["SYS_WATCHDOG_DELIVER_DEADLINE_S"] || 20).to_f,
         ac_drop_pct: (config[:ac_drop_pct] || 3).to_i,
         ac_low_pct: (config[:ac_low_pct] || 20).to_i,
+        thermal_level: (config[:thermal_level] || ENV["SYS_WATCHDOG_THERMAL_LEVEL"] || 2).to_i,
+        thermal_min_s: (config[:thermal_min_s] || ENV["SYS_WATCHDOG_THERMAL_MIN_S"] || 600).to_i,
         allowlist: build_allowlist(home, config[:allowlist]),
         self_pid: config[:self_pid] || Process.pid,
         now: config[:now] || Time.now.to_i
@@ -507,6 +523,7 @@ module SysWatchdog
           processes: -> { snapshot[:processes] },
           swap_gb: -> { snapshot[:swap_gb] },
           battery: -> { nil },
+          thermal: -> { nil },
           disk: -> { snapshot[:disk] },
           wals: -> { snapshot[:wals] }
         }
@@ -590,6 +607,21 @@ module SysWatchdog
       st.success? ? SysWatchdog.parse_battery(out) : nil
     end
 
+    # macOS thermal pressure level, readable without root:
+    # 0 nominal, 1 moderate, 2 heavy, 3 trapping, 4 sleeping. nil when unavailable.
+    def collect_thermal
+      return @collectors[:thermal].call if @collectors.key?(:thermal)
+      # Injected collectors without :thermal (tests, remote snapshots) skip the probe
+      # instead of reading the real machine's state.
+      return nil unless @collectors.empty?
+      return nil unless File.executable?("/usr/bin/notifyutil")
+
+      out, st = Open3.capture2("/usr/bin/notifyutil", "-g", "com.apple.system.thermalpressurelevel")
+      st.success? ? SysWatchdog.parse_thermal_level(out) : nil
+    rescue StandardError
+      nil
+    end
+
     def collect_disk
       return @collectors[:disk].call if @collectors[:disk]
 
@@ -624,6 +656,7 @@ module SysWatchdog
       batt = collect_battery
       disk = collect_disk
       wals = collect_wals
+      thermal = collect_thermal
       anomalies = {}
 
       # 1. Runaway RAM
@@ -739,6 +772,27 @@ module SysWatchdog
         }
       end
 
+      # 5b. Sustained thermal throttling (pressure >= heavy for thermal_min_s)
+      thermal_state = update_thermal_state(state, thermal)
+      if thermal && thermal >= @config[:thermal_level] && thermal_state["heavy_since"]
+        held_s = @config[:now] - thermal_state["heavy_since"].to_i
+        if held_s >= @config[:thermal_min_s]
+          top = procs.sort_by { |p| -p[:pcpu] }.first(3).map do |p|
+            format("%s %.0f%%", File.basename(p[:cmd_display].to_s.split(" ", 2).first.to_s), p[:pcpu])
+          end
+          anomalies["thermal"] = {
+            kind: "thermal",
+            severity: "today",
+            immediate: true,
+            value: thermal.to_f,
+            summary: format(
+              "thermal pressure %s for %s (top CPU, untrusted: %s)",
+              SysWatchdog.thermal_name(thermal), SysWatchdog.format_duration(held_s), top.join(", ")
+            )
+          }
+        end
+      end
+
       # 6. Disk space (home volume)
       if disk && (disk[:used_pct] >= @config[:disk_pct] || disk[:free_gb] <= @config[:disk_free_gb])
         urgent = disk[:used_pct] >= 95 || disk[:free_gb] <= 10.0
@@ -760,8 +814,21 @@ module SysWatchdog
         disk: disk,
         battery: batt,
         anomalies: anomalies,
-        batt_state: batt_state
+        batt_state: batt_state,
+        thermal: thermal,
+        thermal_state: thermal_state
       }
+    end
+
+    def update_thermal_state(state, level)
+      prev = state["thermal"] || {}
+      return {} if level.nil?
+
+      if level >= @config[:thermal_level]
+        { "level" => level, "heavy_since" => (prev["heavy_since"] || @config[:now]).to_i }
+      else
+        { "level" => level }
+      end
     end
 
     def update_battery_state(state, batt)
@@ -898,7 +965,7 @@ module SysWatchdog
         pending_recovery_keys << key
       end
 
-      new_state = { "items" => items, "battery" => eval_res[:batt_state], "updated_at" => @config[:now] }
+      new_state = { "items" => items, "battery" => eval_res[:batt_state], "thermal" => eval_res[:thermal_state], "updated_at" => @config[:now] }
       message = format_message(alerts, recoveries)
 
       if message && !dry_run
