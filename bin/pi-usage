@@ -48,8 +48,8 @@ HELP = <<~TEXT
     { "hide": ["baseten"], "sort": "usage", "hideInactive": true, "idleAfterHours": 48,
       "pacing": true, "age": true, "reset": true, "color": true }
 
-  █ shows usage and │ now; with colour the rest of the bar is a faint band and now marks
-  where the elapsed time ends (or inside the fill). Without colour, ▒ marks elapsed time. Colour is pace:
+  █ shows usage and │ now; with colour the rest of the bar is a faint band, a step
+  stronger up to now, ending in a thin line. Without colour, ▒ marks elapsed time. Colour is pace:
   green well behind, lime about on pace, yellow, orange, red far ahead. SPEND bars
   compare against a budget if available, otherwise the largest monthly spend.
   In --grid each window gets a column by length and a second line for resets.
@@ -331,20 +331,33 @@ end
 # The bar's unused part: a faint band a step off the terminal's own background,
 # lighter on a dark theme and darker on a light one, so the full length shows.
 # PI_USAGE_THEME=light|dark skips the question.
-def track_bg
-  @track_bg ||= begin
+# The terminal's background, once: [rgb or nil, dark?]. PI_USAGE_THEME=light|dark
+# skips the question.
+def terminal_theme
+  @terminal_theme ||= begin
     bg = ENV["PI_USAGE_THEME"].to_s.empty? ? terminal_background : nil
     dark = case ENV["PI_USAGE_THEME"]
            when "light" then false
            when "dark" then true
            else bg ? (bg[0] * 299 + bg[1] * 587 + bg[2] * 114) / 1000 < 128 : !ENV["COLORFGBG"].to_s.match?(/;(7|15)\z/)
            end
-    if bg && TRUECOLOR
-      target = dark ? 255 : 0
-      "48;2;#{bg.map { |c| (c + ((target - c) * (dark ? 0.12 : 0.09))).round }.join(';')}"
-    else
-      dark ? "48;5;236" : "48;5;254"
-    end
+    [bg, dark]
+  end
+end
+
+# The bar's background past the fill: a band a step off the terminal's own
+# background (lighter on a dark theme, darker on a light one) for the whole
+# length, and a stronger step up to now (elapsed: true), so pace shows too.
+def track_bg(elapsed: false)
+  bg, dark = terminal_theme
+  if bg && TRUECOLOR
+    target = dark ? 255 : 0
+    step = dark ? (elapsed ? 0.22 : 0.10) : (elapsed ? 0.17 : 0.07)
+    "48;2;#{bg.map { |c| (c + ((target - c) * step)).round }.join(';')}"
+  elsif dark
+    elapsed ? "48;5;239" : "48;5;235"
+  else
+    elapsed ? "48;5;251" : "48;5;254"
   end
 end
 
@@ -848,10 +861,10 @@ def bar(pct, elapsed, color, enabled)
     # fill's own colour when it falls inside it, so neither leaves a gap.
     if enabled
       next paint("▕", "39;#{shade_bg(color)}", true) if i == tick && i <= fill
-      next paint("│", "1;#{track_bg}", true) if i == tick
+      next paint("▕", "1;#{track_bg(elapsed: true)}", true) if i == tick
       next paint("█", color, true) if i <= fill
 
-      next paint(" ", track_bg, true)
+      next paint(" ", track_bg(elapsed: i < tick), true)
     end
     # ┃ only when usage is actually ahead of the clock, not when rounding lands both in one cell.
     next i <= fill && pct > elapsed.to_f ? "┃" : "│" if i == tick
