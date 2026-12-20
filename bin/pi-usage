@@ -4,8 +4,8 @@
 # pi-usage — list provider usage from pi's shared usage cache.
 #
 # pi's provider-usage extension writes ~/.pi/agent/usage-cache.json so that N
-# concurrent agents share one API fetch per provider. This reads that file and
-# never fetches anything: values are as fresh as the last pi session's poll.
+# concurrent agents share one API fetch per provider. The optional refresh
+# helper updates supported entries; display data always comes from that file.
 
 require "date"
 require "json"
@@ -14,9 +14,12 @@ HELP = <<~TEXT
   pi-usage — list provider usage from pi's shared usage cache
 
   Reads ~/.pi/agent/usage-cache.json (written by pi's provider-usage
-  extension). Never fetches: values are as fresh as the last pi poll.
+  extension). Refresh stale billing and OpenRouter rows first (also for JSON).
+  After 4s, ↻ marks old results. Outstanding requests finish in the background.
 
   Usage: pi-usage [options]
+        --cached         Instant cache only (PI_USAGE_CACHED=1 forces this)
+        --refresh        Ignore freshness; wait up to 60s for supported providers
     -v, --verbose        Show each provider's full detail block
     -p, --provider NAME  Only providers matching NAME (id, label, or alias)
     -s, --sort KEY       name | usage (default, least used first) | pace | age
@@ -98,7 +101,47 @@ def config_path
   File.join(base, "pi-usage", "config.json")
 end
 
-CACHE_FILE = File.join(ENV["PI_AGENT_DIR"] || File.expand_path("~/.pi/agent"), "usage-cache.json")
+AGENT_DIR = File.expand_path([ENV["PI_AGENT_DIR"], ENV["PI_CODING_AGENT_DIR"], "~/.pi/agent"].find { |v| !v.to_s.empty? })
+CACHE_FILE = File.join(AGENT_DIR, "usage-cache.json")
+
+def refresh_usage(force)
+  clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+  deadline = clock.call + (force ? 60 : 4)
+  reader, writer = IO.pipe
+  args = ["pi-usage-refresh", "--budget-ms", (((deadline - clock.call) * 1000).floor - 250).to_s]
+  args << "--refresh" if force
+  pid = Process.spawn({ "PI_CODING_AGENT_DIR" => AGENT_DIR, "PI_AGENT_DIR" => AGENT_DIR }, *args,
+                      in: File::NULL, out: writer, err: File::NULL)
+  writer.close
+  waiter = Process.detach(pid)
+  data = +""
+  until data.end_with?("\n")
+    remaining = deadline - clock.call
+    raise IOError unless remaining.positive? && IO.select([reader], nil, nil, remaining)
+    data << reader.read_nonblock(4096)
+    raise IOError if data.bytesize > 16_384
+  end
+  raise IOError unless waiter.join([deadline - clock.call, 0].max) && [0, 1].include?(waiter.value.exitstatus)
+  summary = JSON.parse(data)
+  raise IOError unless summary.is_a?(Hash) && summary["version"] == 1 && summary["mode"] == (force ? "force" : "stale")
+  states = summary["drivers"]
+  raise IOError unless states.is_a?(Hash) && states.values.all? { |s| %w[fresh updated pending cooldown skipped failed].include?(s) }
+
+  states
+rescue SystemCallError, IOError, JSON::ParserError
+  warn "pi-usage: refresh unavailable; showing cache"
+  {}
+ensure
+  writer&.close
+  reader&.close
+end
+
+def read_cache
+  JSON.parse(File.read(CACHE_FILE))
+rescue JSON::ParserError, SystemCallError
+  warn "pi-usage: cannot read usage cache"
+  exit 1
+end
 
 def load_config
   path = config_path
@@ -109,8 +152,8 @@ def load_config
 
   warn "pi-usage: #{path} is not a JSON object, ignoring it"
   {}
-rescue JSON::ParserError => e
-  warn "pi-usage: #{path} is not valid JSON (#{e.message.lines.first&.strip}), ignoring it"
+rescue JSON::ParserError
+  warn "pi-usage: #{path} is not valid JSON, ignoring it"
   {}
 end
 
@@ -120,12 +163,23 @@ opts = { verbose: false, json: false, provider: nil, stale: nil, hide: [], show:
 args = ARGV.dup
 until args.empty?
   arg = args.shift
+  if %w[-p --provider -s --sort --stale --idle-after --hide --show].include?(arg) &&
+     (args.empty? || args.first.empty? || args.first.start_with?("--"))
+    warn "pi-usage: missing option value"
+    exit 2
+  end
+  if %w[--stale --idle-after].include?(arg) && !Float(args.first, exception: false)&.finite?
+    warn "pi-usage: expected a number"
+    exit 2
+  end
   case arg
   when "-h", "--help" then puts HELP
                         exit 0
   when "-v", "--verbose" then opts[:verbose] = true
   when "-j", "--json" then opts[:json] = true
   when "--all" then opts[:all] = true
+  when "--cached" then opts[:cached] = true
+  when "--refresh" then opts[:refresh] = true
   when "--inactive" then opts[:inactive] = true
   when "-r", "--reverse" then opts[:reverse] = true
   when "--no-pace" then opts[:pacing] = false
@@ -145,11 +199,15 @@ until args.empty?
   when "--hide" then opts[:hide].concat(args.shift.to_s.split(","))
   when "--show" then opts[:show].concat(args.shift.to_s.split(","))
   else
-    warn "pi-usage: unknown option #{arg} (try --help)"
+    warn "pi-usage: unknown option (try --help)"
     exit 2
   end
 end
 
+if opts[:cached] && opts[:refresh]
+  warn "pi-usage: --cached and --refresh conflict"
+  exit 2
+end
 config = load_config
 opts[:color] = config["color"] if opts[:color].nil? && [true, false].include?(config["color"])
 opts[:color] = $stdout.tty? && !ENV["NO_COLOR"] if opts[:color].nil?
@@ -168,12 +226,19 @@ unless SORTS.include?(opts[:sort])
   exit 2
 end
 
+states = {}
+initial = {}
+unless opts[:cached] || ENV["PI_USAGE_CACHED"] == "1"
+  initial = read_cache if File.exist?(CACHE_FILE)
+  states = refresh_usage(opts[:refresh]) if initial.is_a?(Hash)
+end
+
 unless File.exist?(CACHE_FILE)
   warn "pi-usage: no cache at #{CACHE_FILE} — run a pi session first"
   exit 1
 end
 
-cache = JSON.parse(File.read(CACHE_FILE))
+cache = read_cache
 unless cache.is_a?(Hash)
   warn "pi-usage: unexpected cache shape in #{CACHE_FILE}"
   exit 1
@@ -562,6 +627,13 @@ rows.each do |row|
 end
 
 titles = columns.map { |column| column == SPEND ? "SPEND" : BUCKET_TITLES[column] }
+rows.each do |row|
+  key = row[:key]
+  next unless %w[pending skipped failed cooldown].include?(states[key])
+  next unless initial[key].is_a?(Hash) && initial[key]["fetchedAt"] == row[:entry]["fetchedAt"]
+
+  row[:label] = "↻#{row[:label]}"
+end
 widths = [rows.map { |r| r[:label].length }.max || 0, "PROVIDER".length].max
 col_widths = columns.each_with_index.map do |column, index|
   cells = rows.map { |row| row[:rendered][column][:cell][:plain].length }
