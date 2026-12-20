@@ -28,7 +28,25 @@ is_running() {
     # A bare `kill -0` only proves the pid is alive, not that it's still us —
     # pids get reused, and a stale pidfile pointing at an unrelated process
     # would otherwise block every future `awake on`.
-    kill -0 "$pid" 2>/dev/null && ps -p "$pid" -o command= 2>/dev/null | grep -q awake
+    kill -0 "$pid" 2>/dev/null || return 1
+    # A plain `grep -q awake` over the whole command line false-positives on
+    # any process that merely mentions this script, e.g. `vim bin/awake` — so
+    # require the awake script itself to be the executed program (either the
+    # bare path, when the kernel keeps it as argv[0], or the script argument
+    # right after a shell interpreter), not just an argument to something else.
+    local cmd prog arg
+    cmd="$(ps -p "$pid" -o command= 2>/dev/null)"
+    local -a parts
+    IFS=' ' read -r -a parts <<< "$cmd" || true
+    prog=${parts[0]:-}
+    arg=${parts[1]:-}
+    [[ "$(basename -- "$prog" 2>/dev/null)" == awake ]] && return 0
+    case "$(basename -- "$prog" 2>/dev/null)" in
+        bash | sh | dash | zsh)
+            [[ "$(basename -- "$arg" 2>/dev/null)" == awake ]] && return 0
+            ;;
+    esac
+    return 1
 }
 
 is_dark() {

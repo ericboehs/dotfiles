@@ -38,13 +38,39 @@ rm -f "$PIDFILE"
 is_running && got=true || got=false
 assert "no pidfile" false "$got"
 
-# A pidfile pointing at this test's own shell, which really is still alive and
-# really does have "awake" in its command line (invoked as .../awake_test.sh
-# via the shebang interpreter) -> running. is_running is sourced in-process,
-# so $$ here is this script's own pid.
+# A pidfile pointing at this test's own shell -> not running: the command
+# line is .../test/awake_test.sh (invoked via the shebang interpreter), which
+# only shares a substring with "awake", not the actual script. This used to
+# assert true here, exercising the same `grep -q awake` bug this file now
+# guards against (see the ps-stub cases below). is_running is sourced
+# in-process, so $$ here is this script's own pid.
 echo $$ > "$PIDFILE"
 is_running && got=true || got=false
-assert "live pid, awake in command" true "$got"
+assert "live pid, name merely contains awake (awake_test.sh)" false "$got"
+
+# ps-stub cases: is_running shells out to `ps`, and a shell function named ps
+# takes precedence over the real binary, so these pin down exactly what
+# command lines are (and are not) recognized without needing to spawn a real
+# bash-invoked bin/awake or a real vim. $$ (this test's own pid) is always
+# alive, so kill -0 passes regardless of what `ps` is stubbed to return.
+echo $$ > "$PIDFILE"
+
+ps() { echo "/bin/bash /Users/x/dotfiles/bin/awake"; }
+is_running && got=true || got=false
+assert "bash-invoked bin/awake, no args (monitor mode)" true "$got"
+
+ps() { echo "/bin/bash /Users/x/dotfiles/bin/awake on"; }
+is_running && got=true || got=false
+assert "bash-invoked bin/awake, with a command arg" true "$got"
+
+# The actual bug: a plain substring grep would call this "running" too, just
+# because "awake" appears somewhere on the command line of an unrelated
+# process editing the file.
+ps() { echo "vim bin/awake"; }
+is_running && got=true || got=false
+assert "vim editing bin/awake is not awake running" false "$got"
+
+unset -f ps
 
 # A pidfile pointing at a real, live process that is NOT awake (a long-running
 # sleep) -> not running. This is the actual bug: a bare `kill -0` would call
