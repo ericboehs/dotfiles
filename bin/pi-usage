@@ -48,7 +48,7 @@ HELP = <<~TEXT
     { "hide": ["baseten"], "sort": "usage", "hideInactive": true, "idleAfterHours": 48,
       "pacing": true, "age": true, "reset": true, "color": true }
 
-  █ shows usage and │ now; with colour the rest of the bar is blank and now marks
+  █ shows usage and │ now; with colour the rest of the bar is a faint band and now marks
   where the elapsed time ends (or inside the fill). Without colour, ▒ marks elapsed time. Colour is pace:
   green well behind, lime about on pace, yellow, orange, red far ahead. SPEND bars
   compare against a budget if available, otherwise the largest monthly spend.
@@ -306,6 +306,47 @@ def shade(index)
 end
 
 def shade_bg(code) = code.sub(/\A38/, "48")
+
+# The terminal's background as [r, g, b] (0-255), asked with OSC 11 on /dev/tty;
+# nil when it doesn't answer within 150 ms or there is no terminal.
+def terminal_background
+  require "io/console"
+  reply = +""
+  File.open("/dev/tty", "r+") do |tty|
+    tty.raw do |io|
+      io.write("\e]11;?\a")
+      io.flush
+      while IO.select([io], nil, nil, 0.15)
+        reply << io.read_nonblock(64)
+        break if reply.end_with?("\a", "\e\\")
+      end
+    end
+  end
+  m = reply.match(%r{rgb:(\h+)/(\h+)/(\h+)}) or return nil
+  m.captures.map { |h| (h.to_i(16) * 255.0 / ((16**h.length) - 1)).round }
+rescue StandardError
+  nil
+end
+
+# The bar's unused part: a faint band a step off the terminal's own background,
+# lighter on a dark theme and darker on a light one, so the full length shows.
+# PI_USAGE_THEME=light|dark skips the question.
+def track_bg
+  @track_bg ||= begin
+    bg = ENV["PI_USAGE_THEME"].to_s.empty? ? terminal_background : nil
+    dark = case ENV["PI_USAGE_THEME"]
+           when "light" then false
+           when "dark" then true
+           else bg ? (bg[0] * 299 + bg[1] * 587 + bg[2] * 114) / 1000 < 128 : !ENV["COLORFGBG"].to_s.match?(/;(7|15)\z/)
+           end
+    if bg && TRUECOLOR
+      target = dark ? 255 : 0
+      "48;2;#{bg.map { |c| (c + ((target - c) * (dark ? 0.12 : 0.09))).round }.join(';')}"
+    else
+      dark ? "48;5;236" : "48;5;254"
+    end
+  end
+end
 
 def pct_level(pct)
   return 0 if pct.nil?
@@ -803,14 +844,14 @@ def bar(pct, elapsed, color, enabled)
   fill = (BAR_WIDTH * pct / 100.0).round.clamp(0, BAR_WIDTH)
   tick = (BAR_WIDTH * elapsed.to_f / 100).round.clamp(0, BAR_WIDTH)
   (1..BAR_WIDTH).map do |i|
-    # With colour: the fill alone (no track), and now as a line, painted on the
+    # With colour: the fill on a faint full-length band (track_bg), and now as a line on
     # fill's own colour when it falls inside it, so neither leaves a gap.
     if enabled
       next paint("▕", "39;#{shade_bg(color)}", true) if i == tick && i <= fill
-      next paint("│", "1", true) if i == tick
+      next paint("│", "1;#{track_bg}", true) if i == tick
       next paint("█", color, true) if i <= fill
 
-      next " "
+      next paint(" ", track_bg, true)
     end
     # ┃ only when usage is actually ahead of the clock, not when rounding lands both in one cell.
     next i <= fill && pct > elapsed.to_f ? "┃" : "│" if i == tick

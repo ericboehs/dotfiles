@@ -165,14 +165,18 @@ class UsageTest < Minitest::Test
     assert_includes out.lines.find { |l| l.include?('xai') }, "\e[#{red}m█"
     assert_includes out.lines.find { |l| l.include?('opencode') }, "\e[#{green}m█"
     assert_includes out, "\e[39;48;2;208;74;74m▕", 'now inside the fill sits on the fill colour'
-    assert_includes out, "\e[1m│", 'now past the fill is a line on the track'
-    refute_includes out, '─', 'the unused part is left blank'
+
+    refute_includes out, '─'
+    assert_includes out, "\e[48;5;236m ", 'the unused part is a faint band (dark theme when the terminal says nothing)'
+    assert_includes out, "\e[1;48;5;236m│", 'now past the fill sits on the band'
     refute_match(/[┃▒░]|38;5;245/, out)
     grid = tty_usage('--cached', '--grid')
     assert_includes grid, "\e[#{lime}m85%"
     assert_includes grid, "\e[#{red}m30%"
     @env['COLORTERM'] = nil
     assert_includes tty_usage('--cached'), "\e[38;5;167m█"
+    @env['PI_USAGE_THEME'] = 'light'
+    assert_includes tty_usage('--cached'), "\e[48;5;254m "
   end
 
   def test_cached
