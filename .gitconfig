@@ -115,10 +115,10 @@
     merge-conflict-theirs-diff-header-decoration-style = "#3e3e43" box
 [credential "https://github.com"]
 	helper =
-	helper = "!f() { for g in /opt/homebrew/bin/gh /usr/bin/gh /usr/local/bin/gh; do [ -x \"$g\" ] && exec \"$g\" auth git-credential \"$@\"; done; exit 1; }; f"
+	helper = "!f() { for g in /opt/homebrew/bin/gh /usr/bin/gh /usr/local/bin/gh /home/linuxbrew/.linuxbrew/bin/gh \"$HOME/.local/bin/gh\"; do [ -x \"$g\" ] && exec \"$g\" auth git-credential \"$@\"; done; exit 1; }; f"
 [credential "https://gist.github.com"]
 	helper =
-	helper = "!f() { for g in /opt/homebrew/bin/gh /usr/bin/gh /usr/local/bin/gh; do [ -x \"$g\" ] && exec \"$g\" auth git-credential \"$@\"; done; exit 1; }; f"
+	helper = "!f() { for g in /opt/homebrew/bin/gh /usr/bin/gh /usr/local/bin/gh /home/linuxbrew/.linuxbrew/bin/gh \"$HOME/.local/bin/gh\"; do [ -x \"$g\" ] && exec \"$g\" auth git-credential \"$@\"; done; exit 1; }; f"
 [http]
 	postBuffer = 524288000
 [hook "gitleaks"]
@@ -161,7 +161,7 @@
 	signingkey = ~/.ssh/id_ed25519.pub
 [credential "https://github.ec.va.gov"]
 	helper =
-	helper = "!f() { for g in /opt/homebrew/bin/gh /usr/bin/gh /usr/local/bin/gh; do [ -x \"$g\" ] && exec \"$g\" auth git-credential \"$@\"; done; exit 1; }; f"
+	helper = "!f() { for g in /opt/homebrew/bin/gh /usr/bin/gh /usr/local/bin/gh /home/linuxbrew/.linuxbrew/bin/gh \"$HOME/.local/bin/gh\"; do [ -x \"$g\" ] && exec \"$g\" auth git-credential \"$@\"; done; exit 1; }; f"
 [credential "https://va.ghe.com"]
 	helper = 
-	helper = "!f() { for g in /opt/homebrew/bin/gh /usr/bin/gh /usr/local/bin/gh; do [ -x \"$g\" ] && exec \"$g\" auth git-credential \"$@\"; done; exit 1; }; f"
+	helper = "!f() { for g in /opt/homebrew/bin/gh /usr/bin/gh /usr/local/bin/gh /home/linuxbrew/.linuxbrew/bin/gh \"$HOME/.local/bin/gh\"; do [ -x \"$g\" ] && exec \"$g\" auth git-credential \"$@\"; done; exit 1; }; f"
