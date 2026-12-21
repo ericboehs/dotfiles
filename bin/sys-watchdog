@@ -753,6 +753,9 @@ module SysWatchdog
             kind: "ac_drain",
             severity: urgent ? "now" : "today",
             immediate: urgent,
+            # A battery holding steady on AC is one alert, not an hourly one:
+            # repeat only after it drops further.
+            repeat_only_if_worse: true,
             value: (100 - batt[:pct]).to_f,
             summary: format(
               "battery at %d%% and draining on AC power (peak on AC: %d%%, discharging=%s)",
@@ -927,7 +930,12 @@ module SysWatchdog
           else
             doubled = entry["last_value"].to_f > 0 && info[:value].to_f >= entry["last_value"].to_f * 2.0
             cooled = (@config[:now] - entry["last_alert_at"].to_i) >= @config[:cooldown_s]
-            doubled || cooled
+            if info[:repeat_only_if_worse]
+              escalated = info[:severity] == "now" && entry["last_severity"] != "now"
+              escalated || (cooled && info[:value].to_f > entry["last_value"].to_f)
+            else
+              doubled || cooled
+            end
           end
 
         if should_alert
@@ -935,6 +943,7 @@ module SysWatchdog
           entry["alerted"] = true
           entry["last_alert_at"] = @config[:now]
           entry["last_value"] = info[:value]
+          entry["last_severity"] = info[:severity]
         end
 
         items[key] = entry

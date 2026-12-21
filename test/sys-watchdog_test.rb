@@ -114,6 +114,32 @@ class SysWatchdogTest < Minitest::Test
     assert_includes @sent[0][:message], "6 orphaned busy processes"
   end
 
+  def test_steady_ac_battery_does_not_re_alert_until_it_drops_further
+    pct = 80
+    batt = -> { { on_ac: true, pct: pct, discharging: true, charging: false } }
+    cols = { processes: -> { [] }, swap_gb: -> { 0.0 }, battery: batt, wals: -> { [] } }
+
+    make_runner(now: 1000, collectors: cols).run
+    make_runner(now: 1060, collectors: cols).run
+    assert_equal 1, @sent.length, "first sustained drain alerts once"
+
+    # Holding at the same level well past the 1h cooldown: no repeat.
+    [5000, 9000, 20_000].each { |t| make_runner(now: t, collectors: cols).run }
+    assert_equal 1, @sent.length, "a steady battery must not re-alert"
+
+    # It drops further after the cooldown: alert again.
+    pct = 74
+    make_runner(now: 20_060, collectors: cols).run
+    assert_equal 2, @sent.length
+    assert_includes @sent.last[:message], "74%"
+
+    # Crossing into the low-battery (now) band alerts even inside the cooldown.
+    pct = 18
+    make_runner(now: 20_120, collectors: cols).run
+    assert_equal 3, @sent.length
+    assert_includes @sent.last[:message], "now (escalated/repeat) ac_drain:"
+  end
+
   def test_ac_battery_drain_alerts_immediately_when_low
     low_batt = { on_ac: true, pct: 15, discharging: true, charging: false }
     make_runner(host: "gfew", now: 1000, collectors: { processes: -> { [] }, swap_gb: -> { 0.0 }, battery: -> { low_batt }, wals: -> { [] } }).run
