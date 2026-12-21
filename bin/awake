@@ -34,18 +34,32 @@ is_running() {
     # require the awake script itself to be the executed program (either the
     # bare path, when the kernel keeps it as argv[0], or the script argument
     # right after a shell interpreter), not just an argument to something else.
-    local cmd prog arg
+    #
+    # The interpreter name is split off on the first space (interpreter paths
+    # never contain one), but everything after it is matched as a whole, not
+    # split further: bin/awake's own path can contain a space (e.g. a
+    # OneDrive-style "iCloud Drive" checkout), and splitting on spaces would
+    # also mistake an interpreter flag (`bash -x bin/awake`) for the script.
+    local cmd prog rest
     cmd="$(ps -p "$pid" -o command= 2>/dev/null)"
-    local -a parts
-    IFS=' ' read -r -a parts <<< "$cmd" || true
-    prog=${parts[0]:-}
-    arg=${parts[1]:-}
-    [[ "$(basename -- "$prog" 2>/dev/null)" == awake ]] && return 0
+    [[ -n "$cmd" ]] || return 1
+    prog=${cmd%% *}
+    rest=${cmd#"$prog"}
+    rest=${rest# }
     case "$(basename -- "$prog" 2>/dev/null)" in
         bash | sh | dash | zsh)
-            [[ "$(basename -- "$arg" 2>/dev/null)" == awake ]] && return 0
+            # Skip interpreter flags (`bash -x bin/awake`) before matching the
+            # script path, which is left whole (it may itself have a space).
+            while [[ "$rest" == -* && "$rest" == *' '* ]]; do
+                rest=${rest#* }
+            done
+            case "$rest" in
+                awake | "awake "* | *"/awake" | *"/awake "*) return 0 ;;
+            esac
+            return 1
             ;;
     esac
+    [[ "$(basename -- "$prog" 2>/dev/null)" == awake ]] && return 0
     return 1
 }
 
