@@ -510,7 +510,6 @@ module SysWatchdog
         hits_required: (config[:hits_required] || ENV["SYS_WATCHDOG_HITS"] || 2).to_i,
         cooldown_s: (config[:cooldown_s] || ENV["SYS_WATCHDOG_COOLDOWN_S"] || 3600).to_i,
         deliver_deadline_s: (config[:deliver_deadline_s] || ENV["SYS_WATCHDOG_DELIVER_DEADLINE_S"] || 20).to_f,
-        ac_drop_pct: (config[:ac_drop_pct] || 3).to_i,
         ac_low_pct: (config[:ac_low_pct] || 20).to_i,
         thermal_level: (config[:thermal_level] || ENV["SYS_WATCHDOG_THERMAL_LEVEL"] || 2).to_i,
         thermal_min_s: (config[:thermal_min_s] || ENV["SYS_WATCHDOG_THERMAL_MIN_S"] || 600).to_i,
@@ -754,6 +753,9 @@ module SysWatchdog
         anomalies["swap"] = {
           kind: "swap",
           severity: "today",
+          # Steady or shrinking swap is one alert; repeat only after it grows by 2 GB.
+          repeat_only_if_worse: true,
+          worse_by: 2.0,
           value: swap_gb.round(2),
           summary: format("swap usage at %.1f GB (threshold %.1f GB)", swap_gb, @config[:swap_gb])
         }
@@ -762,9 +764,10 @@ module SysWatchdog
       # 4. AC power drain (laptops)
       batt_state = update_battery_state(state, batt)
       if batt && batt[:on_ac]
-        dropped = batt_state["ac_peak_pct"] - batt[:pct]
+        # Only a real discharge counts. "AC attached; not charging" a few points below
+        # the peak is macOS holding the charge (optimized charging, heavy load), not a
+        # drain. A low battery that isn't charging on AC still alerts.
         draining = batt[:discharging] ||
-          (dropped >= @config[:ac_drop_pct] && (@config[:now] - batt_state["ac_since"]) >= 300) ||
           (batt[:pct] <= @config[:ac_low_pct] && !batt[:charging])
         if draining
           urgent = batt[:pct] <= @config[:ac_low_pct]
@@ -953,7 +956,7 @@ module SysWatchdog
             cooled = (@config[:now] - entry["last_alert_at"].to_i) >= @config[:cooldown_s]
             if info[:repeat_only_if_worse]
               escalated = info[:severity] == "now" && entry["last_severity"] != "now"
-              escalated || (cooled && info[:value].to_f > entry["last_value"].to_f)
+              escalated || doubled || (cooled && info[:value].to_f >= entry["last_value"].to_f + info[:worse_by].to_f && info[:value].to_f > entry["last_value"].to_f)
             else
               doubled || cooled
             end

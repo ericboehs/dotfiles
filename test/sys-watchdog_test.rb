@@ -140,6 +140,42 @@ class SysWatchdogTest < Minitest::Test
     assert_includes @sent.last[:message], "now (escalated/repeat) ac_drain:"
   end
 
+  def test_battery_holding_charge_on_ac_never_alerts
+    holding = { on_ac: true, pct: 80, discharging: false, charging: false }
+    cols = { processes: -> { [] }, swap_gb: -> { 0.0 }, battery: -> { holding }, wals: -> { [] } }
+    make_runner(now: 1000, collectors: cols).run
+    holding = { on_ac: true, pct: 77, discharging: false, charging: false }
+    cols[:battery] = -> { holding }
+    [1400, 1460, 1520, 9000].each { |t| make_runner(now: t, collectors: cols).run }
+    assert_empty @sent
+  end
+
+  def test_steady_or_shrinking_swap_does_not_re_alert
+    swap = 11.0
+    cols = { processes: -> { [] }, swap_gb: -> { swap }, battery: -> { nil }, wals: -> { [] } }
+    make_runner(now: 1000, collectors: cols).run
+    make_runner(now: 1060, collectors: cols).run
+    assert_equal 1, @sent.length
+
+    # Past the cooldown: steady, shrinking, or a small rise stays quiet.
+    [[9000, 11.0], [13_000, 10.3], [17_000, 12.5]].each do |t, gb|
+      swap = gb
+      make_runner(now: t, collectors: cols).run
+    end
+    assert_equal 1, @sent.length, "steady/shrinking/+<2 GB swap must not re-alert"
+
+    # Grows by 2 GB or more past the cooldown: alert again.
+    swap = 13.2
+    make_runner(now: 21_000, collectors: cols).run
+    assert_equal 2, @sent.length
+    assert_includes @sent.last[:message], "13.2 GB"
+
+    # Doubling alerts even inside the cooldown.
+    swap = 26.5
+    make_runner(now: 21_060, collectors: cols).run
+    assert_equal 3, @sent.length
+  end
+
   def test_ac_battery_drain_alerts_immediately_when_low
     low_batt = { on_ac: true, pct: 15, discharging: true, charging: false }
     make_runner(host: "gfew", now: 1000, collectors: { processes: -> { [] }, swap_gb: -> { 0.0 }, battery: -> { low_batt }, wals: -> { [] } }).run
