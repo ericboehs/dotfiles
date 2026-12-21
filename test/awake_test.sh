@@ -63,6 +63,22 @@ ps() { echo "/bin/bash /Users/x/dotfiles/bin/awake on"; }
 is_running && got=true || got=false
 assert "bash-invoked bin/awake, with a command arg" true "$got"
 
+# A flag between the interpreter and the script (e.g. `bash -x bin/awake`)
+# used to be mistaken for the script name itself; it must still count as running.
+ps() { echo "/bin/bash -x /Users/x/dotfiles/bin/awake"; }
+is_running && got=true || got=false
+assert "bash -x bin/awake (interpreter flag)" true "$got"
+
+# A space in bin/awake's own path used to split across `parts`, landing "awake"
+# in an arg slot instead of prog/arg and reporting "not running".
+ps() { echo "/bin/bash /Users/eric boehs/dotfiles/bin/awake"; }
+is_running && got=true || got=false
+assert "bash-invoked bin/awake, path contains a space" true "$got"
+
+ps() { echo "/bin/bash /Users/eric boehs/dotfiles/bin/awake on"; }
+is_running && got=true || got=false
+assert "bash-invoked bin/awake, path contains a space, with a command arg" true "$got"
+
 # The actual bug: a plain substring grep would call this "running" too, just
 # because "awake" appears somewhere on the command line of an unrelated
 # process editing the file.
