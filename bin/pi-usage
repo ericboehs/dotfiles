@@ -48,6 +48,9 @@ HELP = <<~TEXT
     { "hide": ["baseten"], "sort": "usage", "hideInactive": true, "idleAfterHours": 48,
       "pacing": true, "age": true, "reset": true, "color": true }
 
+  "color" is false only: it can turn colour off, but never forces it on when output
+  isn't a tty (piped to `less -R`, say) or NO_COLOR is set non-empty.
+
   █ shows usage and │ now; with colour the rest of the bar is a faint band, a step
   stronger up to now, ending in a thin line. Without colour, ▒ marks elapsed time. Colour is pace:
   green well behind, lime about on pace, yellow, orange, red far ahead. SPEND bars
@@ -137,6 +140,9 @@ def refresh_usage(force)
   raise IOError unless states.is_a?(Hash) && states.values.all? { |s| %w[fresh updated pending cooldown skipped failed].include?(s) }
 
   states
+rescue Errno::ENOENT
+  # No pi-usage-refresh on PATH: fall back to the cache quietly, not on every run.
+  {}
 rescue SystemCallError, IOError, JSON::ParserError
   warn "pi-usage: refresh unavailable; showing cache"
   {}
@@ -164,6 +170,72 @@ def load_config
 rescue JSON::ParserError
   warn "pi-usage: #{path} is not valid JSON, ignoring it"
   {}
+end
+
+# Whether to even attempt the OSC 11 / DA1 exchange below: "dumb" and "linux"
+# consoles never answer device queries, and a background job (this runs before
+# refresh_usage, so a job started with `&` or piped into something counts) that
+# tries to flip /dev/tty into raw mode gets stopped by SIGTTOU unless it is in
+# the terminal's own foreground process group. tcgetpgrp itself is a read-only
+# query, so it is safe to call regardless of foreground status.
+def query_terminal?
+  return false if %w[dumb linux].include?(ENV["TERM"].to_s)
+
+  require "fiddle"
+  libc = Fiddle.dlopen(nil)
+  tcgetpgrp = Fiddle::Function.new(libc["tcgetpgrp"], [Fiddle::TYPE_INT], Fiddle::TYPE_INT)
+  File.open("/dev/tty") { |tty| tcgetpgrp.call(tty.fileno) } == Process.getpgrp
+rescue StandardError
+  false
+end
+
+# The terminal's background as [r, g, b] (0-255). OSC 11 (ask for it) and DA1
+# (\e[c, primary device attributes) go out together on /dev/tty in raw mode;
+# DA1 is answered by essentially every terminal, even ones that ignore OSC 11,
+# so its reply (\e[?...c) marks the end of the exchange under one ~1s deadline
+# for the pair. That beats giving OSC 11 alone a short timeout and leaving a
+# slow answer to arrive later, after the terminal is restored, as literal
+# bytes in the shell. nil when there is no terminal, query_terminal? says to
+# leave it alone, or DA1 never answers.
+def terminal_background
+  return nil unless query_terminal?
+
+  clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+  deadline = clock.call + 1.0
+  require "io/console"
+  reply = +""
+  File.open("/dev/tty", "r+") do |tty|
+    tty.raw do |io|
+      io.write("\e]11;?\a\e[c")
+      io.flush
+      until reply.match?(/\e\[\?[\d;]*c/)
+        remaining = deadline - clock.call
+        break unless remaining.positive? && IO.select([io], nil, nil, remaining)
+
+        reply << io.read_nonblock(256)
+      end
+    end
+  end
+  m = reply.match(%r{rgb:(\h+)/(\h+)/(\h+)}) or return nil
+  m.captures.map { |h| (h.to_i(16) * 255.0 / ((16**h.length) - 1)).round }
+rescue StandardError
+  nil
+end
+
+# The terminal's background, once: [rgb or nil, dark?]. PI_USAGE_THEME=light|dark
+# skips the question; any other value (unset, "auto", "Dark", a typo) falls through
+# to asking, same as if the variable didn't exist.
+def terminal_theme
+  @terminal_theme ||= begin
+    theme = ENV["PI_USAGE_THEME"].to_s.downcase
+    bg = %w[light dark].include?(theme) ? nil : terminal_background
+    dark = case theme
+           when "light" then false
+           when "dark" then true
+           else bg ? (bg[0] * 299 + bg[1] * 587 + bg[2] * 114) / 1000 < 128 : !ENV["COLORFGBG"].to_s.match?(/;(7|15)\z/)
+           end
+    [bg, dark]
+  end
 end
 
 opts = { verbose: false, json: false, provider: nil, stale: nil, hide: [], show: [], all: false,
@@ -226,7 +298,9 @@ if opts[:cached] && opts[:refresh]
 end
 config = load_config
 opts[:color] = config["color"] if opts[:color].nil? && [true, false].include?(config["color"])
-opts[:color] = opts[:color] != false && $stdout.tty? && !ENV["NO_COLOR"]
+# NO_COLOR is "disable colour", not "unset the variable"; an empty value (as some
+# tools export it) must not count, per https://no-color.org.
+opts[:color] = opts[:color] != false && $stdout.tty? && ENV["NO_COLOR"].to_s.empty?
 opts[:pacing] = config["pacing"] if opts[:pacing].nil? && [true, false].include?(config["pacing"])
 opts[:pacing] = true if opts[:pacing].nil?
 opts[:age] = config["age"] if opts[:age].nil? && [true, false].include?(config["age"])
@@ -243,6 +317,13 @@ unless SORTS.include?(opts[:sort])
   warn "pi-usage: unknown sort #{opts[:sort].inspect} (one of: #{SORTS.join(', ')})"
   exit 2
 end
+
+# Ask the terminal for its background before refresh_usage's own wait (up to 4s,
+# or 60s with --refresh): querying first means a reply surfaces well before raw
+# mode is turned back off, instead of leaking into the next prompt. Only the bars
+# view (not --grid) ever colours by background (see track_bg), and --json never
+# renders either, so skip it there.
+terminal_theme if opts[:color] && !opts[:grid] && !opts[:json]
 
 states = {}
 initial = {}
@@ -306,44 +387,6 @@ def shade(index)
 end
 
 def shade_bg(code) = code.sub(/\A38/, "48")
-
-# The terminal's background as [r, g, b] (0-255), asked with OSC 11 on /dev/tty;
-# nil when it doesn't answer within 150 ms or there is no terminal.
-def terminal_background
-  require "io/console"
-  reply = +""
-  File.open("/dev/tty", "r+") do |tty|
-    tty.raw do |io|
-      io.write("\e]11;?\a")
-      io.flush
-      while IO.select([io], nil, nil, 0.15)
-        reply << io.read_nonblock(64)
-        break if reply.end_with?("\a", "\e\\")
-      end
-    end
-  end
-  m = reply.match(%r{rgb:(\h+)/(\h+)/(\h+)}) or return nil
-  m.captures.map { |h| (h.to_i(16) * 255.0 / ((16**h.length) - 1)).round }
-rescue StandardError
-  nil
-end
-
-# The bar's unused part: a faint band a step off the terminal's own background,
-# lighter on a dark theme and darker on a light one, so the full length shows.
-# PI_USAGE_THEME=light|dark skips the question.
-# The terminal's background, once: [rgb or nil, dark?]. PI_USAGE_THEME=light|dark
-# skips the question.
-def terminal_theme
-  @terminal_theme ||= begin
-    bg = ENV["PI_USAGE_THEME"].to_s.empty? ? terminal_background : nil
-    dark = case ENV["PI_USAGE_THEME"]
-           when "light" then false
-           when "dark" then true
-           else bg ? (bg[0] * 299 + bg[1] * 587 + bg[2] * 114) / 1000 < 128 : !ENV["COLORFGBG"].to_s.match?(/;(7|15)\z/)
-           end
-    [bg, dark]
-  end
-end
 
 # The bar's background past the fill: a band a step off the terminal's own
 # background (lighter on a dark theme, darker on a light one) for the whole

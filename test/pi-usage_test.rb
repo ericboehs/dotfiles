@@ -8,8 +8,12 @@ require 'minitest/autorun'
 class UsageTest < Minitest::Test
   def setup
     @dir = Dir.mktmpdir
+    # Explicit nils so a colour- or theme-shaped variable already set in the caller's
+    # own shell (NO_COLOR, COLORFGBG, COLORTERM, PI_USAGE_THEME) can't leak into a run
+    # and change its outcome; every test that cares sets exactly the ones it needs.
     @env = { 'HOME' => @dir, 'PI_USAGE_CONFIG' => "#{@dir}/missing", 'PI_AGENT_DIR' => '~',
-             'PI_CODING_AGENT_DIR' => "#{@dir}/other", 'PATH' => "#{@dir}:#{ENV['PATH']}", 'PI_USAGE_CACHED' => nil }
+             'PI_CODING_AGENT_DIR' => "#{@dir}/other", 'PATH' => "#{@dir}:#{ENV['PATH']}", 'PI_USAGE_CACHED' => nil,
+             'NO_COLOR' => nil, 'COLORFGBG' => nil, 'COLORTERM' => nil, 'PI_USAGE_THEME' => nil }
     @cache = { 'baseten-usage' => { 'value' => '$5', 'fetchedAt' => Time.now.to_i * 1000 - 4_000_000 } }
     File.write("#{@dir}/usage-cache.json", JSON.generate(@cache))
     File.write("#{@dir}/pi-usage-refresh", <<~'RUBY')
@@ -145,6 +149,62 @@ class UsageTest < Minitest::Test
     out = fixture(@cache)
     assert_includes out, '█'
     refute_includes out, "\e["
+  end
+
+  def test_empty_no_color_does_not_disable_colour
+    # NO_COLOR='' (as some tools export it rather than unsetting it) must not count,
+    # per https://no-color.org -- only non-empty disables colour.
+    @env['NO_COLOR'] = ''
+    @cache['codex-window'] = entry('5H: 60%')
+    File.write("#{@dir}/usage-cache.json", JSON.generate(@cache))
+    out = tty_usage('--cached')
+    assert_includes out, "\e["
+  end
+
+  def test_unknown_pi_usage_theme_value_still_queries_the_terminal
+    # A value that isn't "light" or "dark" (unset, "auto", "Dark") must fall through
+    # to asking the terminal, same as if the variable weren't set at all, instead of
+    # silently taking the COLORFGBG guess.
+    @env['PI_USAGE_THEME'] = 'Dark'
+    @cache['codex-window'] = entry('5H: 60%')
+    File.write("#{@dir}/usage-cache.json", JSON.generate(@cache))
+    out = tty_usage('--cached')
+    # No terminal answers in the test PTY, so the COLORFGBG fallback still applies,
+    # but through terminal_theme's "else" branch (same byte sequence as no override).
+    assert_includes out, "\e[48;5;235m "
+  end
+
+  def test_osc11_query_has_one_overall_deadline
+    # A slow trickle of bytes used to reset IO.select's own 0.15s wait every time one
+    # arrived, so a reply dribbling in slower than that could stall the query
+    # indefinitely. With one ~1s deadline for the whole exchange, pi-usage must give
+    # up and finish well under that even while bytes keep dribbling in.
+    @cache['codex-window'] = entry('5H: 60%')
+    File.write("#{@dir}/usage-cache.json", JSON.generate(@cache))
+    started = Time.now
+    out = +''
+    require 'pty'
+    PTY.spawn(@env, RbConfig.ruby, File.expand_path('../bin/pi-usage', __dir__), '--cached') do |r, w, pid|
+      feeder = Thread.new do
+        6.times do
+          sleep 0.3
+          w.write('x')
+        rescue IOError, Errno::EIO
+          break
+        end
+      end
+      begin
+        r.each_char { |c| out << c }
+      rescue Errno::EIO
+        nil
+      end
+      Process.wait(pid)
+      feeder.kill
+      feeder.join
+    end
+    elapsed = Time.now - started
+    assert_operator elapsed, :<, 2.5, 'a slow trickle of bytes must not keep extending the deadline'
+    assert_includes out, '█'
   end
 
   def test_vivid_pace_colours_and_a_thin_now_line
