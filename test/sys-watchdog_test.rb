@@ -481,10 +481,29 @@ class SysWatchdogTest < Minitest::Test
     assert_empty @sent
   end
 
+  def test_tart_allowlist_is_exact_not_a_substring_match
+    # "tart" (substring) used to also allowlist any argv[0] basename merely containing
+    # it: restart, kickstart, or the macOS StartupDiskWidgetExtension. "=tart" must
+    # match only the literal name, while the real tart VM process stays allowlisted.
+    restart = { pid: 1, ppid: 10, pgid: 1, rss_gb: 20.0, pcpu: 5.0, etime_s: 300, etime: "05:00", user: "ericboehs", cmd: "restart", cmd_display: "restart" }
+    widget = { pid: 2, ppid: 10, pgid: 2, rss_gb: 20.0, pcpu: 5.0, etime_s: 300, etime: "05:00", user: "ericboehs",
+               cmd: "/System/Library/CoreServices/StartupDiskWidgetExtension", cmd_display: "/System/Library/CoreServices/StartupDiskWidgetExtension" }
+    tart = { pid: 3, ppid: 10, pgid: 3, rss_gb: 20.0, pcpu: 5.0, etime_s: 300, etime: "05:00", user: "ericboehs", cmd: "tart run myvm", cmd_display: "tart run myvm" }
+
+    cols = { processes: -> { [restart, widget, tart] }, swap_gb: -> { 0.0 }, battery: -> { nil }, wals: -> { [] } }
+    r1 = make_runner(now: 1000, collectors: cols).run
+    assert_equal %w[ram:1 ram:2].sort, r1[:anomalies].keys.sort
+  end
+
   def test_parse_thermal_level
     assert_equal 2, SysWatchdog.parse_thermal_level("com.apple.system.thermalpressurelevel 2\n")
     assert_nil SysWatchdog.parse_thermal_level("")
     assert_equal "heavy", SysWatchdog.thermal_name(2)
+  end
+
+  def test_cmd_display_name_prefers_the_app_bundle_over_the_first_space
+    assert_equal "Google Chrome.app", SysWatchdog.cmd_display_name("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --type=renderer")
+    assert_equal "WebContent", SysWatchdog.cmd_display_name("/x/WebContent --flag")
   end
 
   def test_thermal_alerts_after_ten_minutes_heavy_and_resets_when_it_cools
@@ -500,7 +519,7 @@ class SysWatchdogTest < Minitest::Test
     assert res[:anomalies].key?("thermal")
     assert_equal 1, @sent.length
     assert_match(/thermal pressure heavy for 10m/, @sent.last.to_s)
-    assert_match(/WebContent 120%/, @sent.last.to_s)
+    assert_match(/`WebContent` 120%/, @sent.last.to_s)
 
     # A dip below heavy resets the timer; two clean ticks resolve the alert.
     level = 1
@@ -517,5 +536,25 @@ class SysWatchdogTest < Minitest::Test
     cols = { processes: -> { [] }, swap_gb: -> { 0.0 }, battery: -> { nil }, wals: -> { [] }, thermal: -> { nil } }
     res = make_runner(now: 1000, collectors: cols).run
     assert_empty res[:anomalies]
+  end
+
+  def test_a_failed_thermal_probe_does_not_reset_the_heavy_since_timer
+    # A single nil reading mid-streak (a flaky notifyutil call) must not restart the
+    # 10-minute clock: update_thermal_state must carry heavy_since forward unchanged.
+    level = 2
+    hot = { pid: 71_285, ppid: 1, pgid: 71_285, rss_gb: 2.0, pcpu: 120.0, etime_s: 60, etime: "01:00", user: "ericboehs", cmd: "/x/WebContent" }
+    hot[:cmd_display] = hot[:cmd]
+    cols = { processes: -> { [hot] }, swap_gb: -> { 0.0 }, battery: -> { nil }, wals: -> { [] }, thermal: -> { level } }
+
+    (0..4).each { |i| make_runner(now: 1000 + (i * 60), collectors: cols).run } # 5 ticks heavy
+
+    level = nil # one failed probe
+    make_runner(now: 1300, collectors: cols).run
+
+    level = 2 # back to heavy for the remaining 5 ticks
+    (5..9).each { |i| make_runner(now: 1000 + (i * 60), collectors: cols).run }
+    res = make_runner(now: 1600, collectors: cols).run
+
+    assert res[:anomalies].key?("thermal"), "heavy_since must survive the failed probe, not restart"
   end
 end

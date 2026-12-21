@@ -41,7 +41,7 @@ module SysWatchdog
     qemu
     limactl
     com.apple.Virtualization.VirtualMachine
-    tart
+    =tart
     colima
     Docker
     com.docker
@@ -153,6 +153,18 @@ module SysWatchdog
 
   def self.untrusted_cmd(display_cmd)
     "cmd (untrusted): `#{display_cmd}`"
+  end
+
+  # A short, readable process name for the thermal top-CPU list: the .app bundle name
+  # when the path runs through one ("Google Chrome.app", not the basename-at-the-first-
+  # space "Google" that splitting on " " would give), else the executable's basename.
+  # Untrusted, like the rest of a process's command line; callers backtick-wrap it.
+  def self.cmd_display_name(cmd)
+    text = cmd.to_s
+    m = text.match(%r{([^/]+\.app)/})
+    return m[1] if m
+
+    File.basename(text.split(" ", 2).first.to_s)
   end
 
   # Normalises a hostname/argument into the same shape used for state filenames and
@@ -581,7 +593,14 @@ module SysWatchdog
       # named "music" or "docker") skip monitoring for an unrelated command.
       argv0 = cmd.to_s.split(" ", 2).first.to_s
       base = File.basename(argv0).downcase
-      @config[:allowlist].any? { |pat| base.include?(pat.downcase) }
+      # A leading "=" requires an exact match instead of a substring one, for a short
+      # name that would otherwise also match unrelated processes whose basename merely
+      # contains it (plain "tart" matches "restart", "kickstart", any `start*`, and the
+      # macOS StartupDiskWidgetExtension process).
+      @config[:allowlist].any? do |pat|
+        pat = pat.downcase
+        pat.start_with?("=") ? base == pat[1..] : base.include?(pat)
+      end
     end
 
     def collect_processes
@@ -781,7 +800,7 @@ module SysWatchdog
         held_s = @config[:now] - thermal_state["heavy_since"].to_i
         if held_s >= @config[:thermal_min_s]
           top = procs.sort_by { |p| -p[:pcpu] }.first(3).map do |p|
-            format("%s %.0f%%", File.basename(p[:cmd_display].to_s.split(" ", 2).first.to_s), p[:pcpu])
+            format("`%s` %.0f%%", SysWatchdog.cmd_display_name(p[:cmd_display]), p[:pcpu])
           end
           anomalies["thermal"] = {
             kind: "thermal",
@@ -825,7 +844,9 @@ module SysWatchdog
 
     def update_thermal_state(state, level)
       prev = state["thermal"] || {}
-      return {} if level.nil?
+      # A single failed probe (nil) must not reset an in-progress heavy_since timer --
+      # leave the state exactly as it was and let the next good reading pick it back up.
+      return prev if level.nil?
 
       if level >= @config[:thermal_level]
         { "level" => level, "heavy_since" => (prev["heavy_since"] || @config[:now]).to_i }
