@@ -1371,6 +1371,160 @@
           "contextWindow": 196384
         }
       }
+    },
+    "fireworks-nexus": {
+      "baseUrl": "https://api.fireworks.ai/inference",
+      "api": "anthropic-messages",
+      "apiKey": "!fnox get FIREWORKS_NEXUS_API_KEY",
+      "models": [
+        {
+          "id": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+          "name": "DeepSeek V4.1 Flash 1214 (Fireworks Nexus)",
+          "reasoning": true,
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 1048576,
+          "maxTokens": 262144,
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "compat": {
+            "allowEmptySignature": true,
+            "sendSessionAffinityHeaders": true,
+            "supportsEagerToolInputStreaming": false,
+            "supportsCacheControlOnTools": false,
+            "supportsLongCacheRetention": false,
+            "forceAdaptiveThinking": true
+          },
+          "thinkingLevelMap": {
+            "off": "none",
+            "minimal": null,
+            "low": "low",
+            "medium": null,
+            "high": "high",
+            "xhigh": null,
+            "max": "max"
+          }
+        },
+        {
+          "id": "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+          "name": "DeepSeek V4.1 Flash 1214 Ultrafast (Fireworks Nexus)",
+          "reasoning": true,
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 1048576,
+          "maxTokens": 262144,
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "compat": {
+            "allowEmptySignature": true,
+            "sendSessionAffinityHeaders": true,
+            "supportsEagerToolInputStreaming": false,
+            "supportsCacheControlOnTools": false,
+            "supportsLongCacheRetention": false,
+            "forceAdaptiveThinking": true
+          },
+          "thinkingLevelMap": {
+            "off": "none",
+            "minimal": null,
+            "low": "low",
+            "medium": null,
+            "high": "high",
+            "xhigh": null,
+            "max": "max"
+          }
+        },
+        {
+          "id": "accounts/fireworks/routers/deepseek-v4p1-flash-1214-us",
+          "name": "DeepSeek V4.1 Flash 1214 US (Fireworks Nexus)",
+          "reasoning": true,
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 1048576,
+          "maxTokens": 262144,
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "compat": {
+            "allowEmptySignature": true,
+            "sendSessionAffinityHeaders": true,
+            "supportsEagerToolInputStreaming": false,
+            "supportsCacheControlOnTools": false,
+            "supportsLongCacheRetention": false,
+            "forceAdaptiveThinking": true
+          },
+          "thinkingLevelMap": {
+            "off": "none",
+            "minimal": null,
+            "low": "low",
+            "medium": null,
+            "high": "high",
+            "xhigh": null,
+            "max": "max"
+          }
+        }
+      ]
+    },
+    "omlx-gfew": {
+      "baseUrl": "http://127.0.0.1:18000/v1",
+      "api": "openai-completions",
+      "apiKey": "asdf",
+      "compat": {
+        "supportsDeveloperRole": false,
+        "supportsReasoningEffort": false
+      },
+      "models": [
+        {
+          "id": "Qwen4-35B-A3B-oQ4e-mtp",
+          "name": "Qwen4 35B-A3B MTP (gfew oMLX, oQ4e)",
+          "reasoning": true,
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 200000,
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "maxTokens": 32768
+        },
+        {
+          "id": "Qwen4-35B-A3B-oQ6e-mtp",
+          "name": "Qwen4 35B-A3B MTP (gfew oMLX, oQ6e)",
+          "reasoning": true,
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 100000,
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "maxTokens": 32768
+        }
+      ]
     }
   }
 }
