@@ -1506,23 +1506,6 @@
             "cacheWrite": 0
           },
           "maxTokens": 32768
-        },
-        {
-          "id": "Qwen4-35B-A3B-oQ6e-mtp",
-          "name": "Qwen4 35B-A3B MTP (gfew oMLX, oQ6e)",
-          "reasoning": true,
-          "input": [
-            "text",
-            "image"
-          ],
-          "contextWindow": 100000,
-          "cost": {
-            "input": 0,
-            "output": 0,
-            "cacheRead": 0,
-            "cacheWrite": 0
-          },
-          "maxTokens": 32768
         }
       ]
     }
