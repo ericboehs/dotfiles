@@ -501,6 +501,15 @@
             "User-Agent": "copilot/1.0.80 (client/github/cli darwin v24.18.1) term/tmux",
             "Copilot-Integration-Id": "copilot-developer-cli"
           }
+        },
+        "claude-sonnet-5.6": {
+          "compat": {
+            "supportsStrictTools": false
+          },
+          "headers": {
+            "User-Agent": "copilot/1.0.80 (client/github/cli darwin v24.18.1) term/tmux",
+            "Copilot-Integration-Id": "copilot-developer-cli"
+          }
         }
       },
       "baseUrl": "https://copilot-api.va.ghe.com"
