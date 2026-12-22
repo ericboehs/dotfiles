@@ -13,3 +13,7 @@
 -- rex.bind("cmd+backspace", "pane.send_key", { key = "ctrl+u" })          -- 0x7f-0x100000, hex 0x15
 rex.bind("shift+enter", "pane.send_key", { key = "ctrl+j" })            -- 0xd-0x20000, text "\n"
 -- rex.bind("alt+backspace", "pane.send_key", { key = "ctrl+w" })          -- 0x7f-0x80000, hex 0x17
+
+-- Move tab left/right
+rex.bind("ctrl+shift+cmd+[", "client.tab.move", { direction = "backward" })
+rex.bind("ctrl+shift+cmd+]", "client.tab.move", { direction = "forward" })
