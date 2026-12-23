@@ -34,10 +34,14 @@ class SysWatchdogTest < Minitest::Test
         swap_gb: -> { 0.5 },
         battery: -> { nil },
         disk: -> { { used_pct: 50, free_gb: 200.0, mount: "/" } },
+        thermal: -> { nil },
         wals: -> { [] }
       }
     }
-    SysWatchdog::Runner.new(defaults.merge(overrides))
+    # Deep-merge the collectors: a test passing its own `collectors:` must not
+    # drop the default stubs and fall through to the live `df`/`notifyutil`.
+    collectors = defaults[:collectors].merge(overrides[:collectors] || {})
+    SysWatchdog::Runner.new(defaults.merge(overrides).merge(collectors: collectors))
   end
 
   def test_parse_etime
