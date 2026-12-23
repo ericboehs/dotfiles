@@ -1180,6 +1180,38 @@ test_rcargo_hold_gfew() {
   else
     fail "rcargo: unpinned run during a gfew hold: expected coop, got exit=$st out=[$out]"
   fi
+
+  out=$(HOME="$work/home" RBUILD_ORDER="coop gfew" "$rcargo" --hosts 2>&1)
+  st=$?
+  if [ "$st" -eq 0 ] && [ "$out" = coop ]; then
+    pass "rcargo: a gfew hold wins over RBUILD_ORDER"
+  else
+    fail "rcargo: RBUILD_ORDER during a gfew hold: expected coop, got exit=$st out=[$out]"
+  fi
+}
+
+# --- 13. bin/rcargo: RBUILD_ORDER sets the remote order; the default stays gfew, then coop --------
+test_rcargo_order() {
+  local home="$tmp/order_home" rcargo="$here/../rcargo" case_ order want out st
+  mkdir -p "$home"
+  for case_ in '=gfew coop' 'coop gfew=coop gfew' 'gfew coop=gfew coop' 'coop=coop' 'coop coop gfew=coop gfew'; do
+    order=${case_%%=*} want=${case_#*=}
+    out=$(HOME="$home" RBUILD_ORDER="$order" "$rcargo" --hosts 2>&1 | tr '\n' ' ')
+    if [ "$out" = "$want " ]; then
+      pass "rcargo: RBUILD_ORDER='$order' gives $want"
+    else
+      fail "rcargo: RBUILD_ORDER='$order': expected [$want], got [$out]"
+    fi
+  done
+  for order in 'coop local' 'coop,gfew' '*' ' '; do
+    out=$(HOME="$home" RBUILD_ORDER="$order" "$rcargo" --hosts 2>/dev/null)
+    st=$?
+    if [ "$st" -eq 2 ] && [ -z "$out" ]; then
+      pass "rcargo: RBUILD_ORDER='$order' is refused"
+    else
+      fail "rcargo: RBUILD_ORDER='$order': expected exit 2, got exit=$st out=[$out]"
+    fi
+  done
 }
 
 echo "quoting (bin/rcargo, bin/rtest: two shell levels)"
@@ -1216,6 +1248,8 @@ echo "to_nextest (bin/rcargo: test -p runs as nextest only when every argument m
 test_to_nextest
 echo "rcargo hold-gfew (bin/rcargo: RCARGO_HOST=gfew refuses during a hold instead of silently using coop)"
 test_rcargo_hold_gfew
+echo "rcargo order (bin/rcargo: RBUILD_ORDER sets the remote order, default gfew then coop)"
+test_rcargo_order
 
 if [ "$fails" -eq 0 ]; then
   echo "all checks passed (${sh_under_test}: $("$sh_under_test" -c 'echo "$BASH_VERSION"'))"

@@ -2,6 +2,7 @@
 # rcargo [cargo args...]: cargo for this worktree's rust/ workspace, off e14.
 # Host order: gfew, then coop, then local (each host has slots; a busy host falls through).
 # CONTRACT_FRONT/CONTRACT_STRICT runs stay local: the goldens record macOS launchd state and host settings.
+# RBUILD_ORDER="coop gfew" changes the remote order (rcargo only; a host left out is never used).
 # RCARGO_HOST=gfew|coop|local pins a host (still falls back to local if it is busy or down).
 # RBUILD_REMOTE_ONLY=1 (the lane wrappers set it): never local except CONTRACT_* runs; waits for
 # a gfew/coop slot instead, and fails (exit 75) if none frees up within RBUILD_WAIT seconds.
@@ -12,9 +13,19 @@
 # suites) when every argument has a nextest equivalent; see bin/rbuild/nextest.sh. RCARGO_NEXTEST=0
 # keeps plain cargo test.
 set -uo pipefail
-remotes=(gfew coop)
+remotes=()
+set -f
+for h in ${RBUILD_ORDER:-gfew coop}; do
+  case " ${remotes[*]-} " in *" $h "*) continue ;; esac
+  case $h in
+    gfew | coop) remotes+=("$h") ;;
+    *) echo "rcargo: RBUILD_ORDER takes gfew and coop, not '$h'" >&2; exit 2 ;;
+  esac
+done
+set +f
+[ "${#remotes[@]}" -gt 0 ] || { echo "rcargo: RBUILD_ORDER names no host" >&2; exit 2; }
 # A hold on gfew (Eric benchmarking there): ~/.local/state/rcargo/hold-gfew holds an epoch; until
-# then gfew gets no builds, and a run pinned to gfew goes to coop instead.
+# then gfew gets no builds whatever RBUILD_ORDER says, and a run pinned to gfew is refused.
 hold=$(cat ~/.local/state/rcargo/hold-gfew 2>/dev/null)
 if [ -n "$hold" ] && [ "$(date +%s)" -lt "$hold" ] 2>/dev/null; then
   remotes=(coop)
