@@ -178,7 +178,9 @@ class UsageTest < Minitest::Test
     # A slow trickle of bytes used to reset IO.select's own 0.15s wait every time one
     # arrived, so a reply dribbling in slower than that could stall the query
     # indefinitely. With one ~1s deadline for the whole exchange, pi-usage must give
-    # up and finish well under that even while bytes keep dribbling in.
+    # up and finish well under that even while bytes keep dribbling in. The bytes
+    # must arrive faster than the old 0.15s per-read wait (every 0.1s here) and keep
+    # coming well past the 2.5s bound (4s), or the old code passes this too.
     @cache['codex-window'] = entry('5H: 60%')
     File.write("#{@dir}/usage-cache.json", JSON.generate(@cache))
     started = Time.now
@@ -186,8 +188,8 @@ class UsageTest < Minitest::Test
     require 'pty'
     PTY.spawn(@env, RbConfig.ruby, File.expand_path('../bin/pi-usage', __dir__), '--cached') do |r, w, pid|
       feeder = Thread.new do
-        6.times do
-          sleep 0.3
+        40.times do
+          sleep 0.1
           w.write('x')
         rescue IOError, Errno::EIO
           break

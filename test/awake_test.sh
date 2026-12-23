@@ -70,14 +70,39 @@ is_running && got=true || got=false
 assert "bash -x bin/awake (interpreter flag)" true "$got"
 
 # A space in bin/awake's own path used to split across `parts`, landing "awake"
-# in an arg slot instead of prog/arg and reporting "not running".
-ps() { echo "/bin/bash /Users/eric boehs/dotfiles/bin/awake"; }
+# in an arg slot instead of prog/arg and reporting "not running". A spaced
+# path only counts when it names a real file, so make one.
+mkdir -p "$dir/eric boehs/bin"
+: > "$dir/eric boehs/bin/awake"
+ps() { echo "/bin/bash $dir/eric boehs/bin/awake"; }
 is_running && got=true || got=false
 assert "bash-invoked bin/awake, path contains a space" true "$got"
 
-ps() { echo "/bin/bash /Users/eric boehs/dotfiles/bin/awake on"; }
+ps() { echo "/bin/bash $dir/eric boehs/bin/awake on"; }
 is_running && got=true || got=false
 assert "bash-invoked bin/awake, path contains a space, with a command arg" true "$got"
+
+ps() { echo "/bin/bash /Users/x/dotfiles/bin/awake --force"; }
+is_running && got=true || got=false
+assert "bash-invoked bin/awake --force" true "$got"
+
+# `-c` makes the rest a command string, not a script path.
+ps() { echo "bash -c vim bin/awake"; }
+is_running && got=true || got=false
+assert "bash -c 'vim bin/awake' is not awake running" false "$got"
+
+ps() { echo "/bin/zsh -lc /Users/x/dotfiles/bin/awake"; }
+is_running && got=true || got=false
+assert "zsh -lc (bundled -c) is not awake running" false "$got"
+
+# awake as an argument to some other script is not awake itself.
+ps() { echo "zsh run.sh x/bin/awake"; }
+is_running && got=true || got=false
+assert "zsh run.sh x/bin/awake is not awake running" false "$got"
+
+ps() { echo "/bin/bash /Users/x/dotfiles/bin/awake extra"; }
+is_running && got=true || got=false
+assert "bin/awake followed by a non-awake argument" false "$got"
 
 # The actual bug: a plain substring grep would call this "running" too, just
 # because "awake" appears somewhere on the command line of an unrelated

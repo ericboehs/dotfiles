@@ -44,6 +44,13 @@ local function last_pi_resume_line()
       if not part or part == "" then break end
       data = data .. part
     end
+    -- Mid-scrollback, the chunk's first byte is usually mid-line: drop that
+    -- partial line (the overlap re-reads it whole in the next chunk back) so
+    -- a "pi --session" halfway through a line isn't taken as a line start.
+    if start > 0 then
+      local nl = data:find("\n", 1, true)
+      data = nl and data:sub(nl + 1) or ""
+    end
     local found
     for line in ("\n" .. data):gmatch("\n(pi [^\n]*)") do
       if line:find(" --session ", 1, true) then found = line end

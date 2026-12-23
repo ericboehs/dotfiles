@@ -152,15 +152,16 @@ module SysWatchdog
   end
 
   def self.untrusted_cmd(display_cmd)
-    "cmd (untrusted): `#{display_cmd}`"
+    "cmd (untrusted): `#{display_cmd.to_s.tr('`', "'")}`"
   end
 
   # A short, readable process name for the thermal top-CPU list: the .app bundle name
   # when the path runs through one ("Google Chrome.app", not the basename-at-the-first-
   # space "Google" that splitting on " " would give), else the executable's basename.
-  # Untrusted, like the rest of a process's command line; callers backtick-wrap it.
+  # Untrusted, like the rest of a process's command line; callers backtick-wrap it,
+  # so a backtick in the name becomes ' rather than closing the code span early.
   def self.cmd_display_name(cmd)
-    text = cmd.to_s
+    text = cmd.to_s.tr("`", "'")
     m = text.match(%r{([^/]+\.app)/})
     return m[1] if m
 
@@ -511,8 +512,16 @@ module SysWatchdog
         cooldown_s: (config[:cooldown_s] || ENV["SYS_WATCHDOG_COOLDOWN_S"] || 3600).to_i,
         deliver_deadline_s: (config[:deliver_deadline_s] || ENV["SYS_WATCHDOG_DELIVER_DEADLINE_S"] || 20).to_f,
         ac_low_pct: (config[:ac_low_pct] || 20).to_i,
+        # An underpowered charger ("AC attached; not charging" while the level falls)
+        # alerts once the battery has sat this far below its AC peak for this long.
+        ac_weak_drop_pct: (config[:ac_weak_drop_pct] || 10).to_i,
+        ac_weak_min_s: (config[:ac_weak_min_s] || 1800).to_i,
         thermal_level: (config[:thermal_level] || ENV["SYS_WATCHDOG_THERMAL_LEVEL"] || 2).to_i,
         thermal_min_s: (config[:thermal_min_s] || ENV["SYS_WATCHDOG_THERMAL_MIN_S"] || 600).to_i,
+        # A probe outage longer than this (between 2 and 3 one-minute ticks, so the
+        # two nil ticks that resolve a thermal alert also restart its timer) drops
+        # heavy_since instead of carrying it across the gap.
+        thermal_gap_s: (config[:thermal_gap_s] || 150).to_i,
         allowlist: build_allowlist(home, config[:allowlist]),
         self_pid: config[:self_pid] || Process.pid,
         now: config[:now] || Time.now.to_i
@@ -766,8 +775,12 @@ module SysWatchdog
       if batt && batt[:on_ac]
         # Only a real discharge counts. "AC attached; not charging" a few points below
         # the peak is macOS holding the charge (optimized charging, heavy load), not a
-        # drain. A low battery that isn't charging on AC still alerts.
-        draining = batt[:discharging] ||
+        # drain. A low battery that isn't charging on AC still alerts, and so does a
+        # weak charger: well below the AC peak (ac_weak_drop_pct) for ac_weak_min_s.
+        weak_since = batt_state["weak_since"]
+        weak_charger = !batt[:charging] && weak_since &&
+          (@config[:now] - weak_since.to_i) >= @config[:ac_weak_min_s]
+        draining = batt[:discharging] || weak_charger ||
           (batt[:pct] <= @config[:ac_low_pct] && !batt[:charging])
         if draining
           urgent = batt[:pct] <= @config[:ac_low_pct]
@@ -851,10 +864,15 @@ module SysWatchdog
       # leave the state exactly as it was and let the next good reading pick it back up.
       return prev if level.nil?
 
+      # ...but a longer outage must: after it, the first heavy reading is a new streak,
+      # not one that has been "held" through hours of failed probes.
+      last_ok = prev["last_ok_at"]
+      prev = {} if last_ok && (@config[:now] - last_ok.to_i) > @config[:thermal_gap_s]
+
       if level >= @config[:thermal_level]
-        { "level" => level, "heavy_since" => (prev["heavy_since"] || @config[:now]).to_i }
+        { "level" => level, "heavy_since" => (prev["heavy_since"] || @config[:now]).to_i, "last_ok_at" => @config[:now] }
       else
-        { "level" => level }
+        { "level" => level, "last_ok_at" => @config[:now] }
       end
     end
 
@@ -864,7 +882,13 @@ module SysWatchdog
 
       if prev["on_ac"]
         peak = [prev["ac_peak_pct"].to_i, batt[:pct]].max
-        { "on_ac" => true, "ac_since" => prev["ac_since"].to_i, "ac_peak_pct" => peak, "last_pct" => batt[:pct] }
+        next_state = { "on_ac" => true, "ac_since" => prev["ac_since"].to_i, "ac_peak_pct" => peak, "last_pct" => batt[:pct] }
+        # Start (or keep) the weak-charger clock while the level sits well below the
+        # AC peak without charging; charging or climbing back clears it.
+        if !batt[:charging] && batt[:pct] <= peak - @config[:ac_weak_drop_pct]
+          next_state["weak_since"] = (prev["weak_since"] || @config[:now]).to_i
+        end
+        next_state
       else
         { "on_ac" => true, "ac_since" => @config[:now], "ac_peak_pct" => batt[:pct], "last_pct" => batt[:pct] }
       end
