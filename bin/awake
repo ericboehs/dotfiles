@@ -50,12 +50,29 @@ is_running() {
         bash | sh | dash | zsh)
             # Skip interpreter flags (`bash -x bin/awake`) before matching the
             # script path, which is left whole (it may itself have a space).
+            # `-c` (alone or bundled, e.g. `-lc`) means what follows is a
+            # command string, not a script: `bash -c 'vim bin/awake'` isn't us.
+            local flag
             while [[ "$rest" == -* && "$rest" == *' '* ]]; do
+                flag=${rest%% *}
+                [[ "$flag" == -[!-]*c* ]] && return 1
                 rest=${rest#* }
             done
-            case "$rest" in
-                awake | "awake "* | *"/awake" | *"/awake "*) return 0 ;;
-            esac
+            # Drop awake's own trailing arguments, then require that what's
+            # left is exactly the script path -- not `run.sh x/bin/awake`,
+            # where awake is merely an argument to some other script.
+            while true; do
+                case "$rest" in
+                    *" status" | *" stop" | *" on" | *" off" | *" dark" | *" light" | *" bright" | *" --force")
+                        rest=${rest% *} ;;
+                    *) break ;;
+                esac
+            done
+            [[ "$rest" == awake || "$rest" == */awake ]] || return 1
+            # Without a space, rest is one word, so it is the script. With
+            # one, it is only the script if that whole string is a real file
+            # (a path containing a space), not `some-script arg/awake`.
+            [[ "$rest" != *' '* || -f "$rest" ]] && return 0
             return 1
             ;;
     esac
