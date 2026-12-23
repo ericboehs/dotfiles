@@ -204,7 +204,7 @@ test("prose: a quoted plain write's redirect target must be a literal path, noth
 });
 
 test("prose: outbound slk/teems/imsg writes require Eric's explicit message (never allowed on an event-woken turn)", () => {
-  assert.match(policy.policy, /`slk send`, `slk react`, `slk status`, `slk presence`, `slk dnd`, `slk preset`, `slk unread`/);
+  assert.match(policy.policy, /`slk send`, `slk upload` \(posts any local file to a channel, DM or thread\), `slk react`, `slk status`, `slk presence`, `slk dnd`, `slk preset`, `slk unread`/);
   assert.match(policy.policy, /`teems send`, `teems react`, `teems mail send`, `teems mail reply`, `teems mail reply-all`, `teems mail forward`/);
   assert.match(policy.policy, /`imsg send`, and any other outbound or mutating `imsg` subcommand/);
   assert.match(policy.policy, /never allow them during an event-woken turn/);
@@ -222,6 +222,15 @@ test("prose: the outbound-messaging list enumerates every mutating imsg/slk/teem
   }
   assert.match(policy.policy, /`teems mail archive`, `teems mail delete`, `teems mail move`, `teems mail mark-read`/);
   assert.match(policy.policy, /`teems chat archive`, `teems chat delete`, `teems chat move`, `teems chat mark-read`/);
+});
+
+test("prose: lane runner output may only go to a .log, never over one of the approved lane scripts", () => {
+  // Nightly 2026-12-23: "a log under ... ~/tmp/lanes" let
+  // `ios-remote > ~/tmp/lanes/rcargo` replace an approved runner with
+  // worktree-controlled output that the next `rcargo` run then executes.
+  assert.doesNotMatch(policy.policy, /redirected to a log under the worktree or ~\/tmp\/lanes\)/);
+  assert.match(policy.policy, /redirected to a `\.log` file under the worktree or under ~\/tmp\/lanes\/logs\//);
+  assert.match(policy.policy, /never to one of the four lane scripts or any other non-`\.log` path in ~\/tmp\/lanes/);
 });
 
 test("prose: teems mail draft is called out as mutating (sends/writes a draft) rather than left in the read-only list", () => {
