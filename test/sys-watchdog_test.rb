@@ -597,4 +597,78 @@ class SysWatchdogTest < Minitest::Test
 
     assert res[:anomalies].key?("thermal"), "heavy_since must survive the failed probe, not restart"
   end
+
+  def test_a_long_thermal_probe_outage_restarts_the_heavy_since_timer
+    level = 2
+    hot = { pid: 71_285, ppid: 1, pgid: 71_285, rss_gb: 2.0, pcpu: 120.0, etime_s: 60, etime: "01:00", user: "ericboehs", cmd: "/x/WebContent" }
+    hot[:cmd_display] = hot[:cmd]
+    cols = { processes: -> { [hot] }, swap_gb: -> { 0.0 }, battery: -> { nil }, wals: -> { [] }, thermal: -> { level } }
+
+    (0..4).each { |i| make_runner(now: 1000 + (i * 60), collectors: cols).run } # 5 ticks heavy
+
+    level = nil # hours of failed probes
+    (0..120).each { |i| make_runner(now: 1300 + (i * 60), collectors: cols).run }
+
+    level = 2
+    res1 = make_runner(now: 9000, collectors: cols).run
+    res2 = make_runner(now: 9060, collectors: cols).run
+    refute res1[:anomalies].key?("thermal"), "the first heavy reading after an outage starts a new streak"
+    refute res2[:anomalies].key?("thermal")
+    assert_empty @sent
+  end
+
+  def test_thermal_alert_resolved_by_two_failed_probes_does_not_re_alert_at_once
+    level = 2
+    hot = { pid: 71_285, ppid: 1, pgid: 71_285, rss_gb: 2.0, pcpu: 120.0, etime_s: 60, etime: "01:00", user: "ericboehs", cmd: "/x/WebContent" }
+    hot[:cmd_display] = hot[:cmd]
+    cols = { processes: -> { [hot] }, swap_gb: -> { 0.0 }, battery: -> { nil }, wals: -> { [] }, thermal: -> { level } }
+
+    (0..10).each { |i| make_runner(now: 1000 + (i * 60), collectors: cols).run }
+    assert_equal 1, @sent.length
+
+    level = nil
+    make_runner(now: 1660, collectors: cols).run
+    make_runner(now: 1720, collectors: cols).run
+    assert_equal 2, @sent.length
+    assert_match(/resolved thermal/, @sent.last.to_s)
+
+    level = 2
+    res = make_runner(now: 1780, collectors: cols).run
+    refute res[:anomalies].key?("thermal"), "a resolved alert restarts its 10-minute clock"
+    assert_equal 2, @sent.length
+  end
+
+  def test_weak_charger_alerts_after_holding_well_below_the_ac_peak
+    batt = { on_ac: true, pct: 90, discharging: false, charging: false }
+    cols = { processes: -> { [] }, swap_gb: -> { 0.0 }, battery: -> { batt }, wals: -> { [] } }
+    make_runner(now: 1000, collectors: cols).run
+
+    batt = { on_ac: true, pct: 79, discharging: false, charging: false } # 11 below peak
+    [1060, 2000, 2800].each { |t| make_runner(now: t, collectors: cols).run }
+    assert_empty @sent, "under 30 minutes below the peak stays quiet"
+
+    [2860, 2920].each { |t| make_runner(now: t, collectors: cols).run }
+    assert_equal 1, @sent.length
+    assert_includes @sent.last[:message], "ac_drain:"
+    assert_includes @sent.last[:message], "79%"
+  end
+
+  def test_weak_charger_clock_clears_once_it_charges
+    batt = { on_ac: true, pct: 90, discharging: false, charging: false }
+    cols = { processes: -> { [] }, swap_gb: -> { 0.0 }, battery: -> { batt }, wals: -> { [] } }
+    make_runner(now: 1000, collectors: cols).run
+    batt = { on_ac: true, pct: 79, discharging: false, charging: false }
+    make_runner(now: 1060, collectors: cols).run
+    batt = { on_ac: true, pct: 80, discharging: false, charging: true }
+    make_runner(now: 1500, collectors: cols).run
+    batt = { on_ac: true, pct: 79, discharging: false, charging: false }
+    [2860, 2920].each { |t| make_runner(now: t, collectors: cols).run }
+    assert_empty @sent, "charging restarts the weak-charger clock"
+  end
+
+  def test_backticks_in_untrusted_names_cannot_close_the_code_span
+    assert_equal "cmd (untrusted): `rm ' -rf'`", SysWatchdog.untrusted_cmd("rm ` -rf`")
+    assert_equal "ev'il", SysWatchdog.cmd_display_name("/x/ev`il --flag")
+    assert_equal "A'pp.app", SysWatchdog.cmd_display_name("/Applications/A`pp.app/Contents/MacOS/x")
+  end
 end
