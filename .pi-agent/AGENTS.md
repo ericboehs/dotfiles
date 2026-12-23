@@ -14,7 +14,7 @@
 - **Style:** Command line junky - prefer CLI tools over GUIs
 
 ## Response Style
-- After completing a task or stopping, always present 3 suggested next actions prefixed with "Next steps:" as numbered options (1, 2, 3). Each option should represent a different direction (not sequential steps). They should be concrete, ready-to-send messages (not open-ended questions requiring reflection). The user should be able to just reply with a number and work continues.
+- After completing a task or stopping, always present 3 suggested next actions prefixed with "Next steps:" as numbered options (1, 2, 3). Each option should represent a different direction (not sequential steps). They should be concrete, ready-to-send messages (not open-ended questions requiring reflection). The user should be able to just reply with a number and work continues. Don't put quotation marks around them.
 
 # Code Directory Structure
 
