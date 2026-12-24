@@ -33,7 +33,7 @@
     }
   },
   "packages": [
-    "git:github.com/ericboehs/pi-boehsline@45e8e0c29b5993e09a88b973aafcfd59c94f6a8e",
+    "git:github.com/ericboehs/pi-boehsline@7d4c4f3389d76c62a527a76666ae5018ac1481e4",
     "git:github.com/ericboehs/pi-boehsline-va@93d3b9544232879b3f87ec24464b2a72e9cccac5",
     "git:github.com/ericboehs/agent-notify@3787106d66f79493d7301995e06c2e537c091a4f"
   ],
