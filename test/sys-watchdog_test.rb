@@ -266,7 +266,7 @@ class SysWatchdogTest < Minitest::Test
   def test_redact_cmd_scrubs_credential_shapes_and_strips_to_ascii
     assert_equal "curl -H Authorization: Bearer [REDACTED]",
                  SysWatchdog.redact_cmd("curl -H Authorization: Bearer abc123XYZ")
-    assert_equal "somecmd FOO=[REDACTED] arg", SysWatchdog.redact_cmd("somecmd FOO=secret arg")
+    assert_equal "somecmd FOO=[REDACTED]", SysWatchdog.redact_cmd("somecmd FOO=secret arg")
     assert_equal "curl https://[REDACTED]@example.com/x",
                  SysWatchdog.redact_cmd("curl https://user:hunter2@example.com/x")
     assert_equal "gh auth login --with-token [REDACTED]",
@@ -286,8 +286,8 @@ class SysWatchdogTest < Minitest::Test
     assert_equal "mycmd --token=[REDACTED]", SysWatchdog.redact_cmd("mycmd --token=placeholderA")
     assert_equal "mycmd --password=[REDACTED]", SysWatchdog.redact_cmd("mycmd --password=placeholderB")
     assert_equal "mycmd --token [REDACTED]", SysWatchdog.redact_cmd("mycmd --token placeholderC")
-    assert_equal "curl -p [REDACTED] example.com", SysWatchdog.redact_cmd("curl -p placeholderD example.com")
-    assert_equal "curl -u [REDACTED] example.com",
+    assert_equal "curl -p [REDACTED]", SysWatchdog.redact_cmd("curl -p placeholderD example.com")
+    assert_equal "curl -u [REDACTED]",
                  SysWatchdog.redact_cmd("curl -u someuser:placeholderE example.com") # gitleaks:allow (fake credential for the redaction test)
     assert_equal "curl -H X-Api-Key: [REDACTED]", SysWatchdog.redact_cmd("curl -H X-Api-Key: placeholderF")
     assert_equal "curl -H Authorization: token [REDACTED]",
@@ -321,6 +321,22 @@ class SysWatchdogTest < Minitest::Test
 
   def test_redact_quoted_spaces_in_fake_command
     assert_equal "[REDACTED]", SysWatchdog.redact_cmd("tool --token 'placeholder one two'")
+  end
+
+  def test_fake_flattened_ps_value_stops_at_redaction
+    rows = SysWatchdog.parse_ps("777 1 777 12582912 5.0 05:00 ericboehs tool --token placeholder one two\n")
+    result = make_runner(collectors: { processes: -> { rows } }).run
+    summary = result[:anomalies].fetch("ram:777")[:summary]
+    assert_includes summary, "`tool --token [REDACTED]`"
+    refute_match(/placeholder|one two/, [summary, @sent, File.read(@state)].join)
+  end
+
+  def test_fake_redacted_thermal_processes_keep_pids
+    rows = SysWatchdog.parse_ps([95, 90, 75].map { |cpu| "#{cpu} 1 123 1024 #{cpu} 05:00 ericboehs ssh -p2222" }.join("\n"))
+    runner = make_runner(thermal_min_s: 0, collectors: { processes: -> { rows }, thermal: -> { 2 } })
+    summary = runner.evaluate({})[:anomalies].fetch("thermal")[:summary]
+    [95, 90, 75].each { |pid| assert_includes summary, "PID #{pid}" }
+    refute_includes summary, "2222"
   end
 
   def test_redact_query_in_fake_command

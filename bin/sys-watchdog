@@ -154,7 +154,8 @@ module SysWatchdog
 
       tok.gsub(CRED_PREFIX_ANYWHERE_RE) { "[REDACTED]" }
     end
-    tokens.join(" ")
+    last = tokens.index { |word| word.include?("[REDACTED]") }
+    tokens[0..last].join(" ")
   end
 
   def self.untrusted_cmd(display_cmd)
@@ -822,7 +823,8 @@ module SysWatchdog
         held_s = @config[:now] - thermal_state["heavy_since"].to_i
         if held_s >= @config[:thermal_min_s]
           top = procs.sort_by { |p| -p[:pcpu] }.first(3).map do |p|
-            format("`%s` %.0f%%", SysWatchdog.cmd_display_name(p[:cmd_display]), p[:pcpu])
+            name = p[:cmd_display] == "[REDACTED]" ? "PID #{p[:pid]}" : SysWatchdog.cmd_display_name(p[:cmd_display])
+            format("`%s` %.0f%%", name, p[:pcpu])
           end
           anomalies["thermal"] = {
             kind: "thermal",
