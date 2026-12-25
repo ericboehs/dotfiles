@@ -299,6 +299,34 @@ class SysWatchdogTest < Minitest::Test
     assert_equal "mycmd --host=foo.com", SysWatchdog.redact_cmd("mycmd --host=foo.com")
   end
 
+  def test_redact_compact_authorization_in_fake_command
+    assert_equal "[REDACTED]", SysWatchdog.redact_cmd("curl -H Authorization:Bearer placeholder")
+  end
+
+  def test_redact_schemeless_authorization_in_fake_command
+    assert_equal "[REDACTED]", SysWatchdog.redact_cmd("curl -H Authorization: placeholder")
+  end
+
+  def test_redact_glued_user_in_fake_command
+    assert_equal "[REDACTED]", SysWatchdog.redact_cmd("curl -uplaceholder")
+  end
+
+  def test_redact_glued_password_in_fake_command
+    assert_equal "[REDACTED]", SysWatchdog.redact_cmd("tool -pplaceholder")
+  end
+
+  def test_redact_separated_assignment_in_fake_command
+    assert_equal "[REDACTED]", SysWatchdog.redact_cmd("tool --token= placeholder")
+  end
+
+  def test_redact_quoted_spaces_in_fake_command
+    assert_equal "[REDACTED]", SysWatchdog.redact_cmd("tool --token 'placeholder one two'")
+  end
+
+  def test_redact_query_in_fake_command
+    assert_equal "[REDACTED]", SysWatchdog.redact_cmd("curl https://example.test/?access_token=placeholder")
+  end
+
   def test_untrusted_cmd_label
     assert_equal "cmd (untrusted): `foo bar`", SysWatchdog.untrusted_cmd("foo bar")
   end

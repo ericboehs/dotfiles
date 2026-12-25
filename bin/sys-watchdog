@@ -105,6 +105,12 @@ module SysWatchdog
   # untrusted process-supplied text and callers should label it as such (see untrusted_cmd).
   def self.redact_cmd(cmd)
     ascii = cmd.to_s.gsub(/[^\x20-\x7e]/, "")
+    return "[REDACTED]" if ascii.match?(/authorization\s*:(?! +(?:bearer|basic|token|digest) +)/i)
+    return "[REDACTED]" if ascii.match?(/(?:\A| )-[up]\S/i)
+    return "[REDACTED]" if ascii.match?(/[?&][\w.-]*#{CRED_KEYWORD}[\w.-]*=/)
+    return "[REDACTED]" if ascii.match?(/#{CRED_KEYWORD}[\w-]*= +/)
+    return "[REDACTED]" if ascii.match?(/['"]/) && ascii.match?(/#{CRED_KEYWORD}|[\w-]+=|(?:\A| )-[up]|\bbearer\b/i)
+
     redact_next = false
     tokens = ascii.split(" ").map do |tok|
       if redact_next
