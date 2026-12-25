@@ -145,6 +145,18 @@ class TriageDeckTest < Minitest::Test
     assert_equal AVATAR, by_id['ok-2']['avatarData']
   end
 
+  %w[short_first long_first].each do |order|
+    define_method("test_fake_clipped_collision_#{order}") do
+      ids = ['x' * 39, 'x' * 39 + '😀']
+      ids.reverse! if order == 'long_first'
+      fake('slk', out: deck(*ids.map { |id| item(id, 'slack', '1796000000.000100') }))
+      out, err, status = run_deck('--no-teams', '--no-outlook')
+      refute status.success?
+      assert_empty out
+      assert_includes err, 'conflicting card IDs'
+    end
+  end
+
   def test_caps_at_the_limit_and_dedupes_ids
     items = (1..30).map { |n| item("s-#{n}", 'slack', "17960#{format('%05d', n)}.000100") }
     fake('slk', out: deck(*items, items.first))

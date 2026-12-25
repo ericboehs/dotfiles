@@ -75,7 +75,10 @@ module TriageDeck
       2
     else
       results = sources.map { |src| Thread.new { [src.name, fetch(src)] } }.map(&:value)
-      publish(JSON.generate(merge(results)))
+      deck = merge(results)
+      return 1 unless deck
+
+      publish(JSON.generate(deck))
     end
 
     def publish(json)
@@ -200,7 +203,14 @@ module TriageDeck
         counts << "#{clean.size} #{name}"
         items.concat(clean)
       end
-      items = items.uniq { |it| it['id'] }.sort_by { |it| [-stamp(it['at']), it['id']] }
+      items.uniq! { |it| it['id'] }
+      items.each { |it| it['id'] = canvas_clip(it['id'].gsub(/\s+/, ' ').strip, ID_MAX) }
+      if items.uniq { |it| it['id'] }.size != items.size
+        @err.puts 'triage-deck: conflicting card IDs after clipping'
+        return nil
+      end
+
+      items.sort_by! { |it| [-stamp(it['at']), it['id']] }
       dropped = items.size - @opts[:limit]
       @err.puts "triage-deck: #{dropped} older items left out (limit #{@opts[:limit]})" if dropped.positive?
       subtitle = [counts.join(', '), *failed.map { "#{_1} unavailable" }].reject(&:empty?).join('; ')
@@ -226,7 +236,7 @@ module TriageDeck
       return nil unless item.is_a?(Hash)
       return nil unless [item['id'], item['source'], item['title']].all? { _1.is_a?(String) && !_1.strip.empty? }
 
-      out = { 'id' => canvas_clip(item['id'].gsub(/\s+/, ' ').strip, ID_MAX), 'source' => item['source'], 'title' => item['title'] }
+      out = { 'id' => item['id'], 'source' => item['source'], 'title' => item['title'] }
       LINE_FIELDS.each { |key| out[key] = item[key] if item[key].is_a?(String) }
       out['at'] = item['at'].to_s if item['at'].is_a?(Numeric)
       workspace = item['workspace']
