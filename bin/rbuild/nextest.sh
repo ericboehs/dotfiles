@@ -67,5 +67,5 @@ args_look_secret() {
   printf '%s\n' "$@" |
     grep -qiE 'token|pass|secret|cred|auth|bearer|api[-_]?key|private[-_]?key|://[^/]*@|login|^[[:alnum:]_]+=' ||
     printf '%s\n' "$@" |
-    grep -qE '(^|[=:[:space:],]|-[[:upper:]])(gh[pousr]_|github_pat_|xox[a-z]-|xapp-|sk-|[sr]k_(live|test)_|glpat-|AKIA|ASIA|eyJ|AIza)'
+    grep -qE '(^|[=:[:space:],]|-[[:upper:]]|(^|[=:[:space:],])-[[:lower:]])(gh[pousr]_|github_pat_|xox[a-z]-|xapp-|sk-|[sr]k_(live|test)_|glpat-|AKIA|ASIA|eyJ|AIza)'
 }

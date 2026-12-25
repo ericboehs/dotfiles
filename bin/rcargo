@@ -64,11 +64,8 @@ if [ "${RCARGO_NEXTEST:-1}" != 0 ] && to_nextest "$@"; then
     # mix case sensitivity within one pattern: the first grep is log.rb's plain, case-insensitive
     # keyword/URL check (plus log.rb's `\A\w+=` alternative, `^[[:alnum:]_]+=` here, so a pasted
     # `FOO=secret`-style argument is redacted too); the second is log.rb's glued-short-flag/bare-
-    # token group, matched without -i and with `-[[:upper:]]` (POSIX grep has no \p{Lu}) standing
-    # in for log.rb's `-\p{Lu}` -- a pasted `-Hghp_FAKE`/`-Hxoxc-FAKE` (flag and token glued
-    # together, no `=`/`:`/space between them) is still redacted, but a plain word like `--ask-me`
-    # (lowercase `a` after the `-`) no longer is, matching log.rb's own case-sensitive exact-case
-    # token prefixes.
+    # token group, matched without -i. Lowercase short flags need a preceding boundary so
+    # `-ughp_FAKE` is redacted but `--ask-me` stays visible.
     if args_look_secret "${NEXTEST[@]}"; then
       echo "rcargo: running cargo nextest (args omitted, look credential-shaped; RCARGO_NEXTEST=0 for plain cargo test)" >&2
     else

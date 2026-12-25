@@ -72,7 +72,7 @@ logged_args() {
 for form in --auth --pass --passwd --credentials --creds Bearer --private-key --private_key \
   ghp_FAKE0000 github_pat_FAKE0000 xoxb-FAKE-0000 xoxa-FAKE-0000 xoxp-FAKE-0000 xoxr-FAKE-0000 \
   sk-FAKE0000 glpat-FAKE0000 AKIAFAKE0000 xoxe-FAKE-0000 xapp-FAKE-0000 sk_live_FAKE0000 rk_test_FAKE0000 \
-  ASIAFAKE0000 eyJFAKE0000 AIzaFAKE0000 xoxc-FAKE xoxd-FAKE --x=ghp_FAKE -Hghp_FAKE; do
+  ASIAFAKE0000 eyJFAKE0000 AIzaFAKE0000 xoxc-FAKE xoxd-FAKE --x=ghp_FAKE -Hghp_FAKE -ughp_FAKE; do
   [ "$(logged_args publish "$form" FAKE0000)" = "[redacted]" ] || { echo "not redacted: $form" >&2; exit 1; }
 done
 # Over-redaction regression: a case-insensitive token-prefix group previously caught ordinary,
@@ -82,10 +82,9 @@ for safe in --tz=Asia/Tokyo --ask-me; do
   [ "$(logged_args check "$safe")" = "check $safe" ] || { echo "wrongly redacted: $safe" >&2; exit 1; }
 done
 # rcargo's own echo-redaction check (stderr, never rbuild.jsonl) mirrors log.rb's glued-short-flag
-# group: case-sensitive, with POSIX grep's -[[:upper:]] in place of \p{Lu}. Pull the live pattern
-# out of bin/rcargo itself (anchored on a literal from inside it, not a line number) so this can't
+# group. Pull the live pattern from the nextest helper so this can't
 # silently drift from whatever rcargo actually runs.
-rcargo_token_pattern=$(grep -F 'gh[pousr]_' "$bin/rcargo" | grep -oE "'[^']*'" | head -1)
+rcargo_token_pattern=$(grep -F 'gh[pousr]_' "$bin/rbuild/nextest.sh" | grep -oE "'[^']*'" | head -1)
 rcargo_token_pattern=${rcargo_token_pattern#\'}
 rcargo_token_pattern=${rcargo_token_pattern%\'}
 [ -n "$rcargo_token_pattern" ] || { echo "couldn't find rcargo's glued-token-check pattern" >&2; exit 1; }
@@ -95,8 +94,8 @@ echo "-Hxoxc-FAKE" | grep -qE "$rcargo_token_pattern" ||
   { echo "rcargo credential grep: a glued short flag (-Hxoxc-FAKE) was not redacted" >&2; exit 1; }
 echo "owner::ghp_FAKE" | grep -qE "$rcargo_token_pattern" ||
   { echo "rcargo credential grep: a non-glued token (owner::ghp_FAKE) was not redacted" >&2; exit 1; }
-# Case-sensitive (no -i, unlike log.rb's plain-keyword group) means a lowercase glued flag no
-# longer over-redacts, matching log.rb's own (?-i:...) exact-case token prefixes.
+echo "-ughp_FAKE" | grep -qE "$rcargo_token_pattern" ||
+  { echo "rcargo credential grep: a lowercase short flag was not redacted" >&2; exit 1; }
 echo "--ask-me" | grep -qE "$rcargo_token_pattern" &&
   { echo "rcargo credential grep: --ask-me was wrongly redacted (glued-flag group must be case-sensitive)" >&2; exit 1; }
 # Credential subcommands never reach a remote host, even pinned or with a free slot.
