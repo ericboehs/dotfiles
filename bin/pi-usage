@@ -386,7 +386,9 @@ def shade(index)
   TRUECOLOR ? "38;2;#{SHADES[index].join(';')}" : "38;5;#{SHADES_256[index]}"
 end
 
-def shade_bg(code) = code.sub(/\A38/, "48")
+def shade_bg(code)
+  code.sub(/\A38/, "48")
+end
 
 # The bar's background past the fill: a band a step off the terminal's own
 # background (lighter on a dark theme, darker on a light one) for the whole
