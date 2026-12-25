@@ -226,7 +226,7 @@ module TriageDeck
       return nil unless item.is_a?(Hash)
       return nil unless [item['id'], item['source'], item['title']].all? { _1.is_a?(String) && !_1.strip.empty? }
 
-      out = { 'id' => item['id'].gsub(/\s+/, ' ').strip[0, ID_MAX], 'source' => item['source'], 'title' => item['title'] }
+      out = { 'id' => canvas_clip(item['id'].gsub(/\s+/, ' ').strip, ID_MAX), 'source' => item['source'], 'title' => item['title'] }
       LINE_FIELDS.each { |key| out[key] = item[key] if item[key].is_a?(String) }
       out['at'] = item['at'].to_s if item['at'].is_a?(Numeric)
       workspace = item['workspace']
@@ -237,8 +237,8 @@ module TriageDeck
       end
       avatar = item['avatarData']
       out['avatarData'] = avatar if avatar.is_a?(String) && avatar.length <= AVATAR_MAX && avatar.match?(AVATAR_RE)
-      out['url'] = item['url'] if item['url'].is_a?(String) && item['url'].match?(%r{\Ahttps://\S+\z}) && item['url'].length <= 2000
-      LOOKUP_FIELDS.each { |key| out[key] = item[key] if item[key].is_a?(String) && item[key].length <= LOOKUP_MAX }
+      out['url'] = item['url'] if item['url'].is_a?(String) && item['url'].match?(%r{\Ahttps://\S+\z}) && canvas_fits?(item['url'], 2000)
+      LOOKUP_FIELDS.each { |key| out[key] = item[key] if item[key].is_a?(String) && canvas_fits?(item[key], LOOKUP_MAX) }
       mail_id = message_id(item['messageId'])
       out['messageId'] = mail_id if mail_id
       out['unread'] = item['unread'] if [true, false].include?(item['unread'])
@@ -247,6 +247,14 @@ module TriageDeck
       reply = clean_reply(item['reply'], mail_id)
       out['reply'] = reply if reply
       out
+    end
+
+    def canvas_fits?(value, max)
+      value.length <= max && value.encode('UTF-16LE').bytesize <= max * 2
+    end
+
+    def canvas_clip(value, max)
+      value[0, max].encode('UTF-16LE').byteslice(0, max * 2).encode('UTF-8', invalid: :replace, replace: '')
     end
 
     def clip(value, max)
@@ -275,7 +283,7 @@ module TriageDeck
       return '' if value.nil?
       return nil unless value.is_a?(String) && value.bytesize <= TEXT_MAX
 
-      value[0, PROMPT_MAX]
+      canvas_clip(value, PROMPT_MAX)
     end
 
     def clean_actions(actions)
@@ -324,7 +332,7 @@ module TriageDeck
 
     def direct_value?(value)
       case value
-      when String then value.length <= DIRECT_MAX_STRING
+      when String then canvas_fits?(value, DIRECT_MAX_STRING)
       when Integer, true, false then true
       when Float then value.finite?
       else false

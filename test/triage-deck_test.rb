@@ -342,6 +342,38 @@ class TriageDeckTest < Minitest::Test
     assert_match(/bad --workspace "-x"/, err)
   end
 
+  def test_id_does_not_split_a_surrogate_pair_at_the_canvas_limit
+    fake('slk', out: deck(item("#{'a' * 39}😀", 'slack', '1796000000.1')))
+    got, = run_deck('--no-teams', '--no-outlook')
+
+    assert_equal ['a' * 39], got['items'].map { _1['id'] }
+  end
+
+  def test_prompt_fits_the_canvas_utf16_limit
+    got = one_item(reply: { 'draftPrompt' => '😀' * 1901 })
+
+    assert_equal '😀' * 1900, got.dig('reply', 'draftPrompt')
+  end
+
+  def test_direct_values_over_the_utf16_limit_are_dropped_not_retargeted
+    direct = { 'op' => 'mail.read', 'id' => '😀' * 80 }
+    good = { 'label' => 'Read', 'direct' => direct }
+    bad = good.merge('direct' => direct.merge('id' => "#{direct['id']}x"))
+
+    assert_equal [good], one_item(actions: [bad, good])['actions']
+  end
+
+  def test_lookup_fields_respect_the_canvas_utf16_limit
+    got = one_item(handle: '😀' * 81, login: '😀' * 80)
+
+    refute got.key?('handle')
+    assert_equal '😀' * 80, got['login']
+  end
+
+  def test_url_respects_the_canvas_utf16_limit
+    refute one_item(url: "https://example.test/#{'😀' * 1000}").key?('url')
+  end
+
   def test_a_long_id_is_cut_to_40
     fake('slk', out: deck(item("#{'y' * 40}z", 'slack', '1796000000.1')))
     got, = run_deck('--no-teams', '--no-outlook')
