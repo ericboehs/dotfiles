@@ -1,50 +1,30 @@
 # About Eric
+- Engineer on EERT (Engineering Excellence Response Team) at VA, through Oddball (federal contractor). Lead: Alex Teal. Focus: developer tooling, platform engineering.
+- Prefers Ruby/Rails, shell scripts, and CLI tools over GUIs.
+- Daily notes: `~/Documents/Wiki/daily/YYYY-MM-DD.md`.
+- Code: `~/Code/<host>/<org>/<repo>`, e.g. `~/Code/github.com/ericboehs/dotfiles`, `~/Code/va.ghe.com/software/eert`.
 
-## Personal
-- Daily notes in `~/Documents/Wiki/daily/` (YYYY-MM-DD.md format, weekly notes YYYY-Www.md)
+# Answers
+- When you finish or stop, end with "Next steps:" and 3 numbered options: different directions, not steps in a row, each a ready-to-send message he can pick by number. No quotation marks around them.
 
-## Work
-- **Role:** Engineer on EERT (Engineering Excellence Response Team) at VA
-- **Company:** Oddball (federal contractor)
-- **Focus areas:** Developer tooling, platform engineering
-- **Team:** Alex Teal (lead)
-
-## Tech Preferences
-- **Languages:** Ruby/Rails preferred, comfortable with shell scripting
-- **Style:** Command line junky - prefer CLI tools over GUIs
-
-## Response Style
-- After completing a task or stopping, always present 3 suggested next actions prefixed with "Next steps:" as numbered options (1, 2, 3). Each option should represent a different direction (not sequential steps). They should be concrete, ready-to-send messages (not open-ended questions requiring reflection). The user should be able to just reply with a number and work continues. Don't put quotation marks around them.
-
-# Code Directory Structure
-
-My code lives in `~/Code` and follows the `host/org/repo` structure:
-- `~/Code/github.com/org/repo` → github.com/org/repo (e.g., `~/Code/github.com/ericboehs/dotfiles`)
-- `~/Code/va.ghe.com/org/repo` → va.ghe.com/org/repo (e.g., `~/Code/va.ghe.com/software/eert`)
-
-# Tool Preferences
+# Tools
 
 ## Shell commands (bash tool)
-- One step per line. Don't chain unrelated steps with `;` or `&&` on one line; put each on its own line (a multi-line command is fine).
-- Break long pipelines and `&&` chains across lines with a trailing `\` or `|`, indenting the continuation.
-- Long inline edits (`sed`, `python -c`, `ruby -e`) go in a heredoc or a script file, not a one-line string.
-- Split unrelated work into separate tool calls (batch independent ones in parallel) instead of one long command.
-- **Over ssh, send the commands to bash:** `ssh HOST bash -s <<'EOF'`. The bash tool runs bash here, but the login shell on coop and gfew is zsh, which stops the whole command when a wildcard matches nothing and reserves names like `status`. A bare `ssh HOST 'cmd'` is only for one plain command without wildcards, loops or variables.
+- One step per line; don't chain unrelated steps with `;` or `&&`. Break long pipelines across lines with a trailing `\` or `|`.
+- Long inline edits (`sed`, `python -c`, `ruby -e`) go in a heredoc or a script file.
+- Unrelated work goes in separate tool calls, independent ones in parallel.
+- **Over ssh, send the commands to bash:** `ssh HOST bash -s <<'EOF'`. The login shell on coop and gfew is zsh, which stops the whole command when a wildcard matches nothing and reserves names like `status`. A bare `ssh HOST 'cmd'` is only for one plain command without wildcards, loops or variables.
 
-## Git
-- Never use `git commit --no-verify` to bypass hooks
-- Prefer conventional commits when appropriate
-
-## GitHub
-- When posting issues, PRs, comments, or review replies on my behalf, sign off with `— 🤖 <model>, posting on behalf of @ericboehs` (DHH's convention), e.g. `— 🤖 Muse 1.3, posting on behalf of @ericboehs`. Never guess `<model>` from the system prompt. In pi, get it via the bash tool with `pi-model-name` (uses `$PI_PROVIDER`/`$PI_MODEL`, prints pretty name like `Muse 1.3` or `Opus 5`); if the script is missing, use `printf '%s/%s\n' "$PI_PROVIDER" "$PI_MODEL"` output verbatim.
-- **Issue artifacts (I like them):** when creating or updating an issue with a plan, research or mockup, attach it with `gh issue artifact create <issue> 'file.md#Name'` (`.html` files render as interactive mockups) and put a PNG screenshot in the body as a fallback. va.ghe.com doesn't support them yet (HTTP 503 "Artifact storage is not available"); use the issue body there.
+## Git and GitHub
+- Never use `git commit --no-verify`. Prefer conventional commits.
+- Issues, PRs, comments and review replies posted for Eric end with `— 🤖 <model>, posting on behalf of @ericboehs`. Get `<model>` from `pi-model-name`, never from the system prompt.
+- **Issue artifacts:** attach a plan, research or mockup to its issue with `gh issue artifact create <issue> 'file.md#Name'` (`.html` shows as an interactive mockup), plus a PNG screenshot in the body. On va.ghe.com, which doesn't support them, use the issue body.
 
 ## Research
-- **Use `qmd` to search Eric's knowledge base**: `qmd query "..."` (hybrid) or `qmd search "..."` (fast); scope with `-c <collection>` (`qmd collection list` shows them: `wiki`, `sessions`, `email`, `va-*` repos)
-  - Before asking Eric to re-explain prior work, search the `sessions` collection first
-- **Slack:** Prefer `slk` CLI for Slack data (messages, search, unread, status). A `*.slack.com/archives/` URL means run `slk messages <url>` before answering. Do not ask which command. If he already named a subcommand, use that.
+- Before asking Eric to explain earlier work, search his knowledge base: `qmd search "..."` (fast) or `qmd query "..."` (better), with `-c <collection>`: `sessions`, `wiki`, `email`, `va-*`.
+- Slack: use `slk`. For a `*.slack.com/archives/` URL, run `slk messages <url>` before answering.
 
 ## Credentials
-- Prefer the **1Password CLI (`op`)** for all secrets; see skill `credentials` for syntax + reducing biometric prompts.
-- **Never** write secret values to files, docs, issues, PRs, commits, or memory — treat them as ephemeral (pipes/args only).
-- **Running GUI-bound commands on gfew from e14:** plain `ssh gfew <cmd>` has no desktop session, so `screencapture` returns a blank background and the keychain/`fnox` stay locked. Run them inside gfew's tmux (started from the GUI): `ssh -o ClearAllForwardings=yes gfew 'tmux new-window -d -t code: "<cmd> > /tmp/out 2>&1"'`, then read or `scp` back `/tmp/out`.
+- Use the 1Password CLI (`op`), see skill `credentials`.
+- **Never** write secret values to files, docs, issues, PRs, commits or memory; only pipes and arguments.
+- gfew over ssh has no desktop session: `screencapture` shows a blank background, and the keychain and `fnox` stay locked. Such commands must run in a tmux window started from its desktop.
