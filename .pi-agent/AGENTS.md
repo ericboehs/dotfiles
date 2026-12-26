@@ -29,6 +29,7 @@ My code lives in `~/Code` and follows the `host/org/repo` structure:
 - Break long pipelines and `&&` chains across lines with a trailing `\` or `|`, indenting the continuation.
 - Long inline edits (`sed`, `python -c`, `ruby -e`) go in a heredoc or a script file, not a one-line string.
 - Split unrelated work into separate tool calls (batch independent ones in parallel) instead of one long command.
+- **Over ssh, send the commands to bash:** `ssh HOST bash -s <<'EOF'`. The bash tool runs bash here, but the login shell on coop and gfew is zsh, which stops the whole command when a wildcard matches nothing and reserves names like `status`. A bare `ssh HOST 'cmd'` is only for one plain command without wildcards, loops or variables.
 
 ## Git
 - Never use `git commit --no-verify` to bypass hooks
