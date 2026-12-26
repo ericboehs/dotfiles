@@ -315,6 +315,33 @@ class SysWatchdogTest < Minitest::Test
     assert_equal "[REDACTED]", SysWatchdog.redact_cmd("tool -pplaceholder")
   end
 
+  def test_build_tools_with_long_word_options_are_shown
+    ["xcodebuild -project Botsun.xcodeproj -scheme Botsun -parallel-testing-enabled NO",
+     "/usr/bin/swift-frontend -frontend -c -primary-file a.swift",
+     "clang -pthread -c a.c"].each { |cmd| assert_equal cmd, SysWatchdog.redact_cmd(cmd) }
+  end
+
+  def test_glued_fake_password_stays_hidden_for_other_programs
+    ["mysql -pplaceholder", "/opt/homebrew/bin/mysqldump -uroot -pplaceholder db", "psql -Uplaceholder",
+     "sshpass -pplaceholder ssh host", "sudo mysql -pplaceholder", "unknown -project placeholder",
+     "/tmp/xcodebuild/mysql -pplaceholder"].each { |cmd| assert_equal "[REDACTED]", SysWatchdog.redact_cmd(cmd) }
+  end
+
+  def test_fake_script_run_by_swift_frontend_stays_hidden
+    assert_equal "[REDACTED]", SysWatchdog.redact_cmd("swift-frontend -frontend -interpret a.swift -- -pplaceholder")
+  end
+
+  def test_shown_build_tool_still_hides_a_fake_token
+    assert_equal "xcodebuild -project A.xcodeproj --token [REDACTED]",
+                 SysWatchdog.redact_cmd("xcodebuild -project A.xcodeproj --token placeholder")
+  end
+
+  def test_thermal_alert_names_a_build_tool
+    rows = SysWatchdog.parse_ps("95 1 123 1024 95 05:00 ericboehs /usr/bin/xcodebuild -project Botsun.xcodeproj")
+    runner = make_runner(thermal_min_s: 0, collectors: { processes: -> { rows }, thermal: -> { 2 } })
+    assert_includes runner.evaluate({})[:anomalies].fetch("thermal")[:summary], "`xcodebuild` 95%"
+  end
+
   def test_redact_separated_assignment_in_fake_command
     assert_equal "[REDACTED]", SysWatchdog.redact_cmd("tool --token= placeholder")
   end

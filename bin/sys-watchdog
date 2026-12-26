@@ -100,13 +100,27 @@ module SysWatchdog
   # `Authorization: Bearer V` / `Basic V` / `token V` -- auth scheme word; redact what follows.
   CRED_SCHEME_RE = /\A(?:bearer|basic|token|digest)\z/i.freeze
 
+  # `-uUSER` / `-pPASS` -- a value glued to a short flag, as mysql and curl take it.
+  CRED_GLUED_FLAG_RE = /(?:\A| )-[up]\S/i.freeze
+  # Build tools whose options are long words behind one dash (`-project`, `-primary-file`).
+  # Every other program keeps CRED_GLUED_FLAG_RE: hidden when in doubt.
+  LONG_WORD_OPTION_PROGRAMS = %w[xcodebuild swift-frontend swift-driver swiftc clang clang++ ld].freeze
+
+  def self.glued_credential?(cmd)
+    return false unless cmd.match?(CRED_GLUED_FLAG_RE)
+
+    words = cmd.split(" ")
+    # `swift-frontend -interpret` runs a script, whose own arguments follow.
+    !LONG_WORD_OPTION_PROGRAMS.include?(File.basename(words.first)) || words.include?("-interpret")
+  end
+
   # Redacts credential-shaped tokens in a process command line before it is used in any
   # alert text, log file, or state file. Strips to printable ASCII first; the result is
   # untrusted process-supplied text and callers should label it as such (see untrusted_cmd).
   def self.redact_cmd(cmd)
     ascii = cmd.to_s.gsub(/[^\x20-\x7e]/, "")
     return "[REDACTED]" if ascii.match?(/authorization\s*:(?! +(?:bearer|basic|token|digest) +)/i)
-    return "[REDACTED]" if ascii.match?(/(?:\A| )-[up]\S/i)
+    return "[REDACTED]" if glued_credential?(ascii)
     return "[REDACTED]" if ascii.match?(/[?&][\w.-]*#{CRED_KEYWORD}[\w.-]*=/)
     return "[REDACTED]" if ascii.match?(/#{CRED_KEYWORD}[\w-]*= +/)
     return "[REDACTED]" if ascii.match?(/['"]/) && ascii.match?(/#{CRED_KEYWORD}|[\w-]+=|(?:\A| )-[up]|\bbearer\b/i)
