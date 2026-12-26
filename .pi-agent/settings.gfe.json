@@ -33,15 +33,17 @@
     }
   },
   "packages": [
-    "git:github.com/ericboehs/pi-boehsline@e7dc21ecb561ec004ea6cb2122d0a393a7345819",
+    "git:github.com/ericboehs/pi-boehsline@2f372d69f05c11976057f8392c8692f2795ee549",
     "git:github.com/ericboehs/pi-boehsline-va@93d3b9544232879b3f87ec24464b2a72e9cccac5",
-    "git:github.com/ericboehs/agent-notify@3787106d66f79493d7301995e06c2e537c091a4f"
+    "git:github.com/ericboehs/agent-notify@3787106d66f79493d7301995e06c2e537c091a4f",
+    "../../Code/github.com/ericboehs/botsun/pi-extension/botsun-core"
   ],
-  "lastChangelogVersion": "1.5.2",
+  "lastChangelogVersion": "1.12.0",
   "tuiMode": "fullscreen",
   "fullscreenExitOutput": "resume-hint",
   "extensionChangelogVersions": {
     "{\"source\":\"git:github.com/ericboehs/pi-boehsline@f60ee78860cb183199379127e97ed48a5a945d07\",\"scope\":\"user\"}": "0.2.6",
-    "{\"source\":\"git:github.com/ericboehs/pi-boehsline@e7dc21ecb561ec004ea6cb2122d0a393a7345819\",\"scope\":\"user\"}": "0.2.6"
+    "{\"source\":\"git:github.com/ericboehs/pi-boehsline@e7dc21ecb561ec004ea6cb2122d0a393a7345819\",\"scope\":\"user\"}": "0.2.6",
+    "{\"source\":\"git:github.com/ericboehs/pi-boehsline@2f372d69f05c11976057f8392c8692f2795ee549\",\"scope\":\"user\"}": "0.2.6"
   }
 }

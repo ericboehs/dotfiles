@@ -9,7 +9,7 @@
     {
       "source": "../../Code/github.com/ericboehs/pi-boehsline",
       "extensions": [
-        "extensions/opt-in/botsun-owner/index.ts",
+        "extensions/botsun-adapter/index.ts",
         "extensions/restart/index.ts",
         "packages/agent-link/index.ts"
       ],
@@ -22,7 +22,8 @@
       "extensions": [
         "-extensions/usage-status.ts"
       ]
-    }
+    },
+    "../../Code/github.com/ericboehs/botsun/pi-extension/botsun-core"
   ],
   "extensions": [
     "~/Code/github.com/ericboehs/agent-plugins/pi/extensions/code-lint.ts"

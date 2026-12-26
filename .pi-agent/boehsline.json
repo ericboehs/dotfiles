@@ -3,7 +3,6 @@
   "enable": [
     "approval-guardian",
     "auto-bundle",
-    "botsun-owner",
     "cursor-agent",
     "image-prune",
     "meeting",
